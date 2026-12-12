@@ -5,6 +5,8 @@ import SwiftData
 struct SleepLogEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
+    @Environment(AppTheme.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
     @Query private var schedules: [SleepSchedule]
 
@@ -69,6 +71,9 @@ struct SleepLogEditorView: View {
         NavigationStack {
             Form {
                 durationPreviewSection
+                if editingLog == nil {
+                    sleepQuickPresetsSection
+                }
                 timeWindowSection
                 qualitySection
                 interruptionsSection
@@ -79,6 +84,16 @@ struct SleepLogEditorView: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .appScreenBackground()
+            .tint(theme.colorIdentity.accent)
+            .keyboardSaveBar(
+                title: isEnglish ? "Save" : "حفظ",
+                tint: AppColors.sleepIndigo,
+                canSave: wakeTime > bedtime,
+                isSaving: isSaving,
+                action: save
+            )
             .appIslandSheetHeader(
                 editingLog == nil
                     ? (isEnglish ? "Log Sleep" : "تسجيل النوم")
@@ -119,40 +134,131 @@ struct SleepLogEditorView: View {
         #endif
     }
 
+    private var totalInBedMinutes: Int {
+        max(0, Int(wakeTime.timeIntervalSince(bedtime) / 60))
+    }
+
+    private var totalAwakeMinutes: Int {
+        interruptions.reduce(0) { $0 + $1.durationMinutes }
+    }
+
     private var durationPreviewSection: some View {
         Section {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(isEnglish ? "Net Sleep Duration" : "صافي مدة النوم")
-                        .font(.caption)
-                        .foregroundStyle(AppColors.secondaryText)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(isEnglish ? "Net Sleep Duration" : "صافي مدة النوم")
+                            .font(.caption)
+                            .foregroundStyle(AppColors.secondaryText)
+
+                        if let mins = previewDurationMinutes {
+                            Text(SleepCalculationService.formattedDuration(mins, isEnglish: isEnglish))
+                                .font(.system(.title, design: .rounded, weight: .bold).monospacedDigit())
+                                .foregroundStyle(theme.colorIdentity.accent)
+                        } else {
+                            Text(isEnglish ? "Invalid range" : "نطاق غير صالح")
+                                .font(.headline)
+                                .foregroundStyle(AppColors.crimson)
+                        }
+                    }
+
+                    Spacer()
 
                     if let mins = previewDurationMinutes {
-                        Text(SleepCalculationService.formattedDuration(mins, isEnglish: isEnglish))
-                            .font(.system(.title, design: .rounded, weight: .bold).monospacedDigit())
-                            .foregroundStyle(AppColors.sleepIndigo)
-                    } else {
-                        Text(isEnglish ? "Invalid range" : "نطاق غير صالح")
-                            .font(.headline)
-                            .foregroundStyle(AppColors.crimson)
+                        let delta = mins - targetDurationMinutes
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(isEnglish ? "vs Target" : "مقارنة بالهدف")
+                                .font(.caption)
+                                .foregroundStyle(AppColors.secondaryText)
+                            Text(SleepCalculationService.formattedDelta(delta, isEnglish: isEnglish))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(delta >= 0 ? AppColors.emerald : AppColors.luminousAmber)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((delta >= 0 ? AppColors.emerald : AppColors.luminousAmber).opacity(0.14), in: Capsule())
+                        }
                     }
                 }
 
-                Spacer()
+                if !interruptions.isEmpty, let net = previewDurationMinutes {
+                    Divider().opacity(0.4)
+                    HStack(spacing: 8) {
+                        Label(
+                            isEnglish ? "In bed: \(SleepCalculationService.formattedDuration(totalInBedMinutes, isEnglish: true))" : "في السرير: \(SleepCalculationService.formattedDuration(totalInBedMinutes, isEnglish: false))",
+                            systemImage: "bed.double.fill"
+                        )
+                        .foregroundStyle(AppColors.secondaryText)
 
-                if let mins = previewDurationMinutes {
-                    let delta = mins - targetDurationMinutes
-                    VStack(alignment: .trailing, spacing: 4) {
-                        Text(isEnglish ? "vs Target" : "مقارنة بالهدف")
-                            .font(.caption)
-                            .foregroundStyle(AppColors.secondaryText)
-                        Text(SleepCalculationService.formattedDelta(delta, isEnglish: isEnglish))
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(delta >= 0 ? AppColors.emerald : AppColors.luminousAmber)
+                        Text("·").foregroundStyle(AppColors.secondaryText)
+
+                        Label(
+                            isEnglish ? "Awake: -\(SleepCalculationService.formattedDuration(totalAwakeMinutes, isEnglish: true))" : "استيقاظ: -\(SleepCalculationService.formattedDuration(totalAwakeMinutes, isEnglish: false))",
+                            systemImage: "eye.fill"
+                        )
+                        .foregroundStyle(AppColors.luminousAmber)
+
+                        Spacer()
+
+                        Text(SleepCalculationService.formattedDuration(net, isEnglish: isEnglish))
+                            .fontWeight(.bold)
+                            .foregroundStyle(AppColors.emerald)
                     }
+                    .font(.caption2.monospacedDigit())
                 }
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private var sleepQuickPresetsSection: some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        applyUsualSchedule()
+                    } label: {
+                        Label(isEnglish ? "Slept as usual" : "نمت كالمعتاد", systemImage: "moon.stars.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(AppColors.sleepLavender)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(AppColors.sleepIndigo.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach([6, 7, 8], id: \.self) { hrs in
+                        Button {
+                            withAnimation(.snappy) {
+                                wakeTime = .now
+                                bedtime = Calendar.gregorian().date(byAdding: .hour, value: -hrs, to: wakeTime) ?? wakeTime
+                            }
+                        } label: {
+                            Text(isEnglish ? "\(hrs)h until now" : "\(hrs) ساعات حتى الآن")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func applyUsualSchedule() {
+        let cal = Calendar.gregorian()
+        let today = DayKey.today(calendar: cal)
+        let yesterday = today.adding(days: -1)
+        let target = SleepCalculationService.effectiveSchedule(
+            forWeekday: today.weekday,
+            from: schedules.map(\.snapshot)
+        )
+        withAnimation(.snappy) {
+            bedtime = SleepCalculationService.wallClockDate(on: yesterday, minutes: target.targetBedtimeMinutes, calendar: cal)
+            wakeTime = SleepCalculationService.wallClockDate(on: today, minutes: target.targetWakeTimeMinutes, calendar: cal)
         }
     }
 
@@ -316,7 +422,7 @@ struct SleepLogEditorView: View {
         isSaving = true
         do {
             if let log = editingLog {
-                try SleepStoreService.updateLog(
+                _ = try ActivityProgressEngine.updateSleepLog(
                     log,
                     bedtime: bedtime,
                     wakeTime: wakeTime,
@@ -326,7 +432,7 @@ struct SleepLogEditorView: View {
                     in: context
                 )
             } else {
-                try SleepStoreService.createLog(
+                _ = try ActivityProgressEngine.recordSleepLog(
                     bedtime: bedtime,
                     wakeTime: wakeTime,
                     qualityRating: qualityRating,

@@ -638,7 +638,10 @@ enum RewardEngine {
         }
 
         let badgeBonusXP = badges.filter(\.isUnlocked).reduce(0) { $0 + $1.xpReward }
-        let totalXP = max(state.peakXP, rawXP + badgeBonusXP)
+        let ledgerExtraXP = ActivityLedgerPersistence.loadTransactions(defaults: defaults)
+            .filter { $0.status == .awarded && $0.domain != .habit && $0.domain != .task && $0.domain != .goal }
+            .reduce(0) { $0 + max($1.xpAmount, 0) }
+        let totalXP = max(state.peakXP, rawXP + badgeBonusXP + ledgerExtraXP)
         state.peakXP = totalXP
 
         if state != originalState {

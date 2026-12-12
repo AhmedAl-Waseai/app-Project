@@ -16,6 +16,7 @@ private enum GroupEditorSheet: Identifiable {
 struct GroupsManagerView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppTheme.self) private var theme
     @Query(sort: \ItemGroup.sortOrder) private var groups: [ItemGroup]
     @Query private var habits: [Habit]
     @Query private var tasks: [DailyTask]
@@ -33,6 +34,8 @@ struct GroupsManagerView: View {
                 }
             }
             .navigationTitle("المجموعات")
+            .appScreenBackground()
+            .tint(theme.colorIdentity.accent)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -128,6 +131,7 @@ struct GroupsManagerView: View {
             }
             .onMove(perform: move)
         }
+        .scrollContentBackground(.hidden)
     }
 
     private func itemCountText(for group: ItemGroup) -> String {

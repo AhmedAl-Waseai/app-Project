@@ -82,9 +82,10 @@ enum FinanceStoreService {
         let existingAccounts = (try? context.fetch(FetchDescriptor<FinanceAccount>())) ?? []
         if existingAccounts.isEmpty {
             let isEnglish = AppLanguage.current() == .english
-            context.insert(FinanceAccount(name: isEnglish ? "Cash" : "نقدي", kind: .cash, sortOrder: 0))
-            context.insert(FinanceAccount(name: isEnglish ? "Bank" : "الحساب البنكي", kind: .bank, sortOrder: 1))
-            context.insert(FinanceAccount(name: isEnglish ? "Savings" : "الادخار", kind: .savings, sortOrder: 2))
+            context.insert(FinanceAccount(name: isEnglish ? "Everyday Wallet" : "محفظتي اليومية", kind: .wallet, sortOrder: 0))
+            context.insert(FinanceAccount(name: isEnglish ? "Cash" : "نقدي", kind: .cash, sortOrder: 1))
+            context.insert(FinanceAccount(name: isEnglish ? "Bank" : "الحساب البنكي", kind: .bank, sortOrder: 2))
+            context.insert(FinanceAccount(name: isEnglish ? "Savings" : "الادخار", kind: .savings, sortOrder: 3))
         }
 
         if existingCategories.isEmpty || existingAccounts.isEmpty {
@@ -330,9 +331,11 @@ enum FinanceStoreService {
     ) -> Double {
         var balance = account.initialBalance
         for tx in transactions {
+            // قاعدة واحدة لكل الأنواع: الرصيد الفعلي يحتسب المعاملات المؤكدة فقط.
+            guard tx.status == .confirmed else { continue }
             switch tx.type {
             case .income:
-                if tx.status == .confirmed && tx.accountID == account.id {
+                if tx.accountID == account.id {
                     balance += tx.amount
                 }
             case .expense:

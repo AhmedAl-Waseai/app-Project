@@ -34,17 +34,7 @@ struct UndoBanner: View {
         }
         .padding(.horizontal, AppSpacing.md)
         .padding(.vertical, AppSpacing.sm + 2)
-        .background(.regularMaterial, in: Capsule(style: .continuous))
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        }
-        .shadow(
-            color: .black.opacity(AppElevation.floatingOpacity),
-            radius: AppElevation.floatingRadius,
-            x: 0,
-            y: AppElevation.floatingY
-        )
+        .appControlSurface(shape: Capsule(style: .continuous))
         .accessibilityElement(children: .contain)
     }
 }

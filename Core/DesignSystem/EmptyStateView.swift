@@ -8,9 +8,20 @@ struct EmptyStateView: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
 
+    @Environment(AppTheme.self) private var theme
+
     var body: some View {
         ContentUnavailableView {
-            Label(title, systemImage: systemImage)
+            VStack(spacing: AppSpacing.sm) {
+                if theme.visualTheme != .classic {
+                    GlassIcon(symbol: systemImage, tint: AppColors.accent, size: 46)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(AppColors.accent)
+                }
+                Text(title)
+            }
         } description: {
             VStack(spacing: AppSpacing.xs) {
                 Text(description)
@@ -24,7 +35,7 @@ struct EmptyStateView: View {
         } actions: {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .buttonStyle(PrimaryButtonStyle())
+                    .appPrimaryButtonStyle()
             }
         }
     }
@@ -42,7 +53,7 @@ struct SearchEmptyStateView: View {
             Text("تحقّق من الإملاء أو جرّب كلمة بحث أقصر.")
         } actions: {
             Button("مسح البحث", action: onClear)
-                .buttonStyle(SecondaryButtonStyle())
+                .appSecondaryButtonStyle()
         }
     }
 }

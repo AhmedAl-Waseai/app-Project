@@ -4,10 +4,33 @@ import UserNotifications
 extension Notification.Name {
     static let habitReminderTapped = Notification.Name("habitReminderTapped")
     static let habitReminderCompleted = Notification.Name("habitReminderCompleted")
+    static let sleepChallengeAlarmTriggered = Notification.Name("sleepChallengeAlarmTriggered")
+    static let adhkarReminderTapped = Notification.Name("adhkarReminderTapped")
 }
 
 private func handleHabitNotificationResponse(_ response: UNNotificationResponse) {
     let info = response.notification.request.content.userInfo
+    if (info["section"] as? String) == "adhkar" {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: .adhkarReminderTapped,
+                object: nil,
+                userInfo: info
+            )
+        }
+        return
+    }
+    if (info["section"] as? String) == "sleep" {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: .sleepChallengeAlarmTriggered,
+                object: nil,
+                userInfo: info
+            )
+        }
+        return
+    }
+
     guard let rawID = info["habitID"] as? String,
           let habitID = UUID(uuidString: rawID) else { return }
     let habitName = (info["habitName"] as? String) ?? response.notification.request.content.title
@@ -76,9 +99,40 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private var windowObserver: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         Task { @MainActor in HabitReminder.registerCategories() }
+
+        configureAllWindows()
+        windowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            if let window = notification.object as? NSWindow {
+                self?.configureWindow(window)
+            }
+        }
+    }
+
+    private func configureAllWindows() {
+        for window in NSApplication.shared.windows {
+            configureWindow(window)
+        }
+    }
+
+    private func configureWindow(_ window: NSWindow) {
+        guard !(window is NSPanel) else { return }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.titled)
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = true
+        window.standardWindowButton(.closeButton)?.isHidden = false
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = false
+        window.standardWindowButton(.zoomButton)?.isHidden = false
     }
 
     func userNotificationCenter(

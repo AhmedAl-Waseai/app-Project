@@ -31,6 +31,9 @@ struct DeletedTaskSnapshot {
         task.completedAt = completedAt
         context.insert(task)
         TaskPriorityService.set(priority, for: task.id, in: context)
+        if let goalID {
+            context.insert(GoalTaskLink(goalID: goalID, taskID: task.id))
+        }
         return task
     }
 }

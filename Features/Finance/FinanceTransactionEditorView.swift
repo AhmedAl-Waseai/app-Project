@@ -13,10 +13,13 @@ struct FinanceTransactionEditorView: View {
 
     let initialType: FinanceTransactionType
     let editingTransaction: FinanceTransaction?
+    /// يُستدعى بعد الحذف حتى تعرض الشاشة المستضيفة شريط التراجع.
+    let onDeleted: (DeletedFinanceSnapshot) -> Void
 
     @State private var type: FinanceTransactionType
     @State private var status: FinanceConfirmationStatus
     @State private var amountText: String
+    @State private var isShowingDeleteConfirmation = false
     @State private var title: String
     @State private var notes: String
     @State private var date: Date
@@ -37,9 +40,14 @@ struct FinanceTransactionEditorView: View {
 
     private var isEnglish: Bool { AppLanguage.current() == .english }
 
-    init(initialType: FinanceTransactionType = .expense, editingTransaction: FinanceTransaction? = nil) {
+    init(
+        initialType: FinanceTransactionType = .expense,
+        editingTransaction: FinanceTransaction? = nil,
+        onDeleted: @escaping (DeletedFinanceSnapshot) -> Void
+    ) {
         self.initialType = editingTransaction?.type ?? initialType
         self.editingTransaction = editingTransaction
+        self.onDeleted = onDeleted
 
         _type = State(initialValue: editingTransaction?.type ?? initialType)
         _status = State(initialValue: editingTransaction?.status ?? .confirmed)
@@ -193,12 +201,12 @@ struct FinanceTransactionEditorView: View {
                 if editingTransaction != nil {
                     Section {
                         Button(isEnglish ? "Delete Transaction" : "حذف المعاملة", role: .destructive) {
-                            if let editingTransaction {
-                                context.delete(editingTransaction)
-                                try? context.save()
-                            }
-                            dismiss()
+                            isShowingDeleteConfirmation = true
                         }
+                    } footer: {
+                        Text(isEnglish
+                            ? "You can undo the deletion right after it happens."
+                            : "يمكنك التراجع عن الحذف مباشرةً بعد حدوثه.")
                     }
                 }
             }
@@ -241,6 +249,20 @@ struct FinanceTransactionEditorView: View {
             }
             .onDisappear {
                 suggestionTask?.cancel()
+            }
+            .confirmationDialog(
+                isEnglish ? "Delete Transaction?" : "حذف المعاملة؟",
+                isPresented: $isShowingDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button(isEnglish ? "Delete" : "حذف", role: .destructive) {
+                    deleteEditingTransaction()
+                }
+                Button(isEnglish ? "Cancel" : "إلغاء", role: .cancel) {}
+            } message: {
+                Text(isEnglish
+                    ? "The transaction will be deleted. You can undo right after."
+                    : "ستُحذف المعاملة. يمكنك التراجع مباشرةً بعد الحذف.")
             }
         }
     }
@@ -307,6 +329,14 @@ struct FinanceTransactionEditorView: View {
         )
         suggestedCategory = sug
         categoryID = sug.categoryID
+    }
+
+    private func deleteEditingTransaction() {
+        guard let editingTransaction else { return }
+        let snapshot = FinanceDeletionService.deleteTransaction(editingTransaction, in: context)
+        Task { await FinanceObligationReminder.refresh(in: context) }
+        onDeleted(snapshot)
+        dismiss()
     }
 
     private func save() {

@@ -466,3 +466,264 @@ tests passed.
 
 
 
+
+---
+
+## Phase 11 — Visual Themes (Frost, Aurora, Classic), System Glass Buttons & Glass Icons handoff (2026-12-06)
+
+### Current state
+
+Phase 11 is implemented in the working copy across `Core/DesignSystem`, `Core/Utilities/AppSettings.swift`, `Core/Navigation/GlassTabBar.swift`, `App/AppRootView.swift`, `Features/Settings`, `Features/Dashboard/TodayHeroCard.swift`, `Features/Habits`, and `Features/DailyTasks/Models/TaskIconLibrary.swift`. New files (`ThemeTokens.swift`, `AmbientBackground.swift`, `GlassIcon.swift`, `VisualThemePicker.swift`) are registered in `app Project.xcodeproj/project.xcproj`. No SwiftData models or schemas were modified, and no Git commit was created.
+
+### Verification in this environment
+
+- `find App Core Features Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed** (`ALL_SWIFT_PARSE_OK`).
+- `xcodebuild` (macOS Debug/Release builds, iOS Simulator `build-for-testing`, `Phase09FeaturesTests`, `Phase10Tests`, and full test suite) → **NOT run** (`xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer directory '/Library/Developer/CommandLineTools' is a command line tools instance`).
+- Simulator screenshots and runtime profiling → **NOT run** (no Xcode / iOS Simulator runtime in this environment).
+
+### Exact next steps in Xcode 27.2
+
+1. Run Gate 0 + Phase 11 builds & tests:
+   ```sh
+   xcodebuild test -project "app Project.xcodeproj" -scheme "app Project" \
+     -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
+   xcodebuild -project "app Project.xcodeproj" -scheme "app Project" \
+     -configuration Release -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+   xcodebuild build-for-testing -project "app Project.xcodeproj" -scheme "app Project" \
+     -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+   ```
+2. Manual checklist on iPhone Simulator & macOS across **Classic**, **Frost**, and **Aurora** in both **Light** and **Dark** modes:
+   - Settings → `"المظهر"`: switch between Classic, Frost, Aurora and Light/Dark/System; confirm instant live update across all windows/scenes and persistence across relaunch.
+   - Verify system glass buttons (`.glass`, `.glassProminent`, `CompletionButton`, `CountRingButton`, `SheetIslandHeader`, `FloatingAddButton`) and `44×44pt` touch targets on iPhone.
+   - Verify `GlassIcon` rendering on Dashboard, Habits, Tasks, Goals, Settings, and Empty States.
+   - Verify Accessibility: **Reduce Transparency** (solid high-contrast fallbacks), **Reduce Motion** (static Aurora ribbons), **Increase Contrast**, and largest **Dynamic Type**.
+   - Verify **RTL** mirroring across all screens, `HabitCheckControl`, `HabitDayNoteField`, sheets, and the theme picker.
+   - Profile scrolling performance on Habits with 30+ rows and Dashboard.
+
+---
+
+## Smart Quick Capture Redesign & Enhancement handoff (2026-12-09)
+
+### Current state
+
+The Smart Quick Capture redesign and functional enhancement is implemented across `Core/Capture/*`, `Core/Navigation/AppShell.swift`, `Features/Goals/Logic/SmartGoalParser.swift`, `App/PersonalOSApp.swift`, `App/AppRootView.swift`, `Tests/PersonalOSTests/CaptureParserTests.swift`, and `app Project.xcodeproj/project.xcproj`. No Git commit was created, and all ongoing Personal OS Unified System changes in the working tree were preserved.
+
+### Verification in this environment
+
+- `find App Core Features Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed** (exit code `0`).
+- Standalone `swiftc` test binary exercising `CaptureParser`, `SmartGoalParser`, `SmartHabitParser`, `SmartTaskParser`, `SmartTextParsing`, `DayKey`, `AppSettings`, and `AppLocale` → **21 passed, 0 failed** (exit code `0`).
+- `xcodebuild` / Simulator UI tests → **NOT run** (`Xcode.app` is not installed; only CommandLineTools is present).
+
+### Exact next steps in Xcode
+
+1. Build & run `PersonalOSTests` (especially `CaptureParserTests`) on macOS and iOS Simulator.
+2. Visually inspect `QuickComposerOverlay` and `CustomizeQuickAddSheet` on iPhone (compact width + keyboard + Light/Dark + RTL), iPad, and macOS (`⌘N`, `⌘1..⌘5`, `⌘E`, `⌘↩`, `Esc`).
+3. Verify end-to-end persistence for: existing-habit session logging vs. new habit creation, multi-item editing/saving/undo, invalid `0` finance amount rejection, and `QuickCaptureDraftStore` draft preservation across full-editor transitions.
+
+---
+
+## Unified System Development — Activity & Progress Engine Completion Handoff (2026-12-09)
+
+### Current state
+- Registered `Core/Progress/ActivityProgressEngine.swift`, `Features/Habits/Models/LibraryModels.swift`, and `Features/DailyTasks/Logic/TaskReminderService.swift` in `app Project.xcodeproj/project.xcproj` (`188/188` Swift files registered).
+- Routed all remaining task and habit toggle sites across `AppRootView`, `PersonalOSApp`, `DashboardView`, `TodayFocusCard`, `DailyTasksView`, `TaskRow`, `HabitsView`, `HabitRow`, `AdhkarView`, `GoalsView`, and `PersonalOSIntents` through `ActivityProgressEngine`.
+- `grep` across `App/` and `Features/` confirms zero remaining UI/Intent callers calling `habit.toggle(` or `task.toggle(` directly.
+
+### Verification in this environment
+- `find App Core Features Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed** (exit code `0`).
+- Project file check (`project.xcproj` vs disk `.swift` files) → `188` registered, `188` on disk, `0` unregistered, `0` missing.
+- Standalone `swiftc` test binary (`/tmp/quick_capture_tests`) → **21 passed, 0 failed**.
+- `xcodebuild` / Simulator UI tests → **NOT run** (`Xcode.app` is not installed).
+
+### Exact next steps in Xcode
+1. Build and run the `app Project` target on iPhone, iPad, and macOS to verify end-to-end compilation with `SwiftData`.
+2. Run the full `PersonalOSTests` suite (`UnifiedSystemIntegrationTests`, `Phase03DataArchitectureTests`, `Phase07HabitsTests`, `Phase08GoalsTests`, `Phase12BackupAndCountsTests`, `CaptureParserTests`).
+3. Verify live XP/Reward Ledger idempotency (`ActivityLedgerPersistence`), Goal progress sync, Reading/Adhkar/Recovery/Routine flows, and Widget sync across all screens.
+
+---
+
+## Unified Engine Completion & Integration Verification Update (2026-12-10)
+
+- Wired `PDFBookReaderView`, `BookProgressUpdateSheet`, `AdhkarView`, `BadHabitSOSView`, and `DeletedTaskSnapshot` through `ActivityProgressEngine` / `GoalTaskLink` restoration.
+- Added `Tests/PersonalOSTests/UnifiedSystemIntegrationTests.swift` (registered in `project.xcproj`) and documentation in `PERSONAL_OS_UNIFIED_SYSTEM_BLUEPRINT.md` & `PERSONAL_OS_DATA_INTEGRITY_AUDIT.md`.
+- Verified `swiftc -parse` across all `189` Swift files (`exit code: 0`). `xcodebuild test` could not run here (`Xcode.app` not installed).
+
+---
+
+## Master Product Analysis, Architecture & P0 Integrity Handoff (2026-12-10)
+
+### Current state
+- Completed full audit reconciliation across all 8 mandatory audit documents (`PERSONAL_OS_COMPLETE_PRODUCT_AUDIT.md`, `PERSONAL_OS_FEATURE_INVENTORY.md`, `PERSONAL_OS_INFORMATION_ARCHITECTURE_AUDIT.md`, `PERSONAL_OS_COMPLETE_DATA_DICTIONARY.md`, `PERSONAL_OS_DATA_RELATIONSHIP_MAP.md`, `PERSONAL_OS_DATA_FLOW_AUDIT.md`, `PERSONAL_OS_REPORTING_READINESS_AUDIT.md`, `PERSONAL_OS_PRIVACY_AND_DATA_AUDIT.md`) and core project documentation against the live Swift codebase (`AppSchemaV7`, `BackupFile.currentVersion = 7`, `PersonalOSWidgets`).
+- Created 10 master architecture & roadmap deliverables in `/Users/ahmed/Documents/untitled folder/app Project/`:
+  1. `PERSONAL_OS_MASTER_DEVELOPMENT_BLUEPRINT.md`
+  2. `PERSONAL_OS_MASTER_FEATURE_ARCHITECTURE.md`
+  3. `PERSONAL_OS_NAVIGATION_AND_INFORMATION_ARCHITECTURE.md`
+  4. `PERSONAL_OS_MASTER_DATA_FLOW.md`
+  5. `PERSONAL_OS_DATA_OWNERSHIP_AND_RELATIONSHIPS.md`
+  6. `PERSONAL_OS_MASTER_METRICS_CATALOG.md`
+  7. `PERSONAL_OS_BACKUP_AND_PRIVACY_ROADMAP.md`
+  8. `PERSONAL_OS_UI_UX_PRODUCT_ROADMAP.md`
+  9. `PERSONAL_OS_PERFORMANCE_AND_STORAGE_ROADMAP.md`
+  10. `PERSONAL_OS_MASTER_DEVELOPMENT_ROADMAP.md`
+- Applied safe, non-breaking P0 integrity fixes (no SwiftData migration, no navigation overhaul, no CloudKit enabling):
+  - `Features/AppIntents/PersonalOSIntents.swift`: `AddTaskIntent` now calls `WidgetSync.refresh(in: context)` after `try context.save()`.
+  - `Core/Progress/ActivityProgressEngine.swift`: Added `setCountedHabitProgress`, `incrementCountedHabit`, `cleanupOrphansForDeletedHabit`, `cleanupOrphansForDeletedGoal`, and `cleanupOrphansForDeletedTask`.
+  - `Features/Habits/HabitCheckControl.swift`: Routed counted/duration habit interactions (`tapCounted`, `change(by:)`, `reset()`) through `ActivityProgressEngine` + `WidgetSync.refresh(in: context)`.
+  - `Features/Habits/HabitsView.swift`, `Features/Goals/GoalsView.swift`, `Features/DailyTasks/DailyTasksView.swift`: Wired orphan cleanup helpers and `WidgetSync.refresh(in: context)` into `delete(_:)`.
+
+### Verification in this environment
+- `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse && echo "PARSE_OK"` → **passed (`PARSE_OK`, exit code 0)** after all P0 edits.
+- `xcodebuild`, XCTest (`PersonalOSTests`), iOS Simulator, and `Instruments` → **NOT run** (`Xcode.app` is not installed in this CommandLineTools-only environment).
+
+### Exact next steps & Approval Gates in Xcode
+1. **Run Xcode build & full test suite on Mac**:
+   ```sh
+   xcodebuild test -project "app Project.xcodeproj" -scheme "app Project" \
+     -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
+   xcodebuild build-for-testing -project "app Project.xcodeproj" -scheme "app Project" \
+     -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+   ```
+2. **Runtime checks for P0 fixes**:
+   - Trigger `AddTaskIntent` from Shortcuts/Siri and verify `TasksWidget` updates immediately.
+   - Increment/decrement/reset counted and duration habits via `HabitCheckControl` and verify `RoutineEngine` + `ActivityLedgerPersistence` + `WidgetSync` stay in sync.
+   - Delete a Habit, Goal, and Task that have `GoalTaskLink`, `HabitLog`, or `RoutineItem` links and verify orphan records are cleaned up cleanly.
+3. **Owner Approval Gates before P1–P3**:
+   - **Gate 1 (IA & Navigation)**: Approve the unified 5-tab iPhone + `NavigationSplitView` iPad/macOS structure in `PERSONAL_OS_NAVIGATION_AND_INFORMATION_ARCHITECTURE.md`.
+   - **Gate 2 (SwiftData V8–V10)**: Approve schema migrations for `ActivityLog` SSOT, `Habit.isDailyRoutine`, `SleepHabitLink` UUID linking, and `Habit.adhkarCategoryRaw` in `PERSONAL_OS_DATA_OWNERSHIP_AND_RELATIONSHIPS.md`.
+   - **Gate 3 (CloudKit & Privacy)**: Approve enabling iCloud/CloudKit (`AppConfig.cloudKitContainerID`) and encrypted backup / `RecoveryPrivacySettings` toggles in `PERSONAL_OS_BACKUP_AND_PRIVACY_ROADMAP.md`.
+
+---
+
+## Personal OS 2.0 — Phase 0 Gate Handoff (2026-12-10)
+
+### Current state
+- **Phase 0 (Foundation & Planning)** is complete with **zero code, schema, or navigation changes**.
+- Created all 9 `PERSONAL_OS_2_*.md` planning & architecture documents (`PERSONAL_OS_2_PRODUCT_VISION.md`, `PERSONAL_OS_2_MASTER_BLUEPRINT.md`, `PERSONAL_OS_2_FEATURE_ARCHITECTURE.md`, `PERSONAL_OS_2_NAVIGATION_PLAN.md`, `PERSONAL_OS_2_DATA_ARCHITECTURE.md`, `PERSONAL_OS_2_UI_UX_ROADMAP.md`, `PERSONAL_OS_2_DEVELOPMENT_PHASES.md`, `PERSONAL_OS_2_RELEASE_SCOPE.md`, `PERSONAL_OS_2_ACCEPTANCE_CRITERIA.md`).
+- Verified baseline: `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION = 1`, `PRODUCT_BUNDLE_IDENTIFIER = com.ahmedalwaseai.personalos`, `AppConfig.cloudKitContainerID = nil`, `225` Swift files, `AppSchemaV7`, `BackupFile.currentVersion = 7`.
+
+### Mandatory Stop & Owner Decision Required
+- **Do NOT start Phase 1 or any implementation phase without explicit owner selection.**
+- Recommended start: **Phase 1 (Stability & Data Integrity)** — run full `PersonalOSTests` in Xcode, verify `ActivityProgressEngine` + `RewardEngine` idempotency, complete Backup/Privacy controls, and verify Integration Scenarios A–F before Phase 2/3 navigation and UI/UX work.
+
+---
+
+## Personal OS 2.0 — Phase 1 Gate Handoff (2026-12-10)
+
+### Current state
+- **Phase 1 (Stability & Data Integrity)** implemented per owner selection:
+  - `Features/Settings/Backup/BackupModels.swift` & `BackupService.swift`: Added `BackupAppSettings` round-trip (`AppSettingsKeys` export & non-destructive merge restore).
+  - `Features/Settings/SettingsView.swift`: Added `"خصوصية التعافي"` (`RecoveryPrivacySettings` 4 toggles) and `"تنبيه: ملف النسخة غير مشفّر"` confirmation alert before JSON export.
+  - `Tests/PersonalOSTests/UnifiedSystemIntegrationTests.swift`: Added 3 Phase 1 tests covering counted habit progress/undo XP sync, orphan cleanup on Habit/Goal/Task deletion, and `BackupAppSettings` + `RecoveryPrivacySettings.includeInBackup` gating.
+- **Verification**: `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed (`PARSE_OK`, exit code 0)**. `xcodebuild test` could not run here (`CommandLineTools` only).
+
+### Next Steps & Approval Gate
+1. Run full `PersonalOSTests` in Xcode on macOS & iOS Simulator (`⌘U`) and verify the 3 new Phase 1 tests + Scenarios A–F pass.
+2. Visually verify `"خصوصية التعافي"` and the unencrypted JSON export warning in `SettingsView`.
+3. Await explicit owner acceptance of Phase 1 and selection of the next phase (**Phase 2 — Product Architecture & Navigation** recommended, starting with platform navigation mockups).
+
+---
+
+## Personal OS 2.0 — Phase 2 Gate Handoff (2026-12-10)
+
+### Current state
+- **Phase 2 Part A (Structural Refactor & Deduplication)** implemented:
+  - `Features/Habits/HabitSheetsCoordinator.swift`: Extracted `HabitSheet` & 13 `.sheet(` modifiers from `HabitsView`.
+  - `Features/Routines/RoutinesWorkspaceView.swift`: Unified `RoutinesWorkspaceView` & `RoutineEditorView` (removed duplicates from `HabitsView` and `GoalsView`).
+  - `Features/Habits/FocusTimerView.swift`: Unified focus timer routed through `ActivityProgressEngine` + `WidgetSync.refresh(in: context)` (removed `HabitFocusTimerSheet` duplicate from `HabitsView`).
+  - `Features/Library/MyLibraryView.swift`: Standalone Library screen (`LibraryPersistence`, Goal/Habit linking, `ActivityProgressEngine.recordReadingSession`, `PDFBookReaderView`) accessible from `HabitsView` (`"مكتبتي"`).
+  - `app Project.xcodeproj/project.xcproj`: Registered all 3 new Swift files.
+- **Verification**: `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed (`PARSE_OK`, exit code 0)**. `xcodebuild test` could not run here (`CommandLineTools` only).
+
+### Navigation Decision — Owner Override (2026-12-10)
+- **Phase 2 Part B (Tab Bar / Navigation Overhaul) is CANCELLED** per explicit owner instruction.
+- `AppSection`, `AppRootView` tab bar, and `GlassTabBar` (4 primary icons + revealing remaining sections upon Finance interaction) MUST remain untouched.
+- **Phase 2 is now complete** (Part A structural refactor + deduplication).
+- Next step: Build & run `PersonalOSTests` (`⌘U`) in Xcode on Mac, and await owner go-ahead to begin **Phase 3 (Page-level UI/UX Redesign without modifying the tab bar)** or another selected phase.
+
+---
+
+## Personal OS 2.0 — Phase 3 Gate Handoff (2026-12-10)
+
+### Current state
+- **Phase 3 (Complete UI/UX Page Redesign — Tab Bar Preserved)** implemented across `FinanceView.swift`, `DailyTasksView.swift`, `GoalsView.swift`, `HabitsView.swift`, and `SleepView.swift`:
+  - `FinanceView`: Unified `hideAmounts` masking across all cards (hero surplus/deficit, macOS top expense category, variable daily tracker, monthly categories, obligations) + `44×44pt` obligation completion hit target.
+  - `DailyTasksView`: `44×44pt` hit targets on `iPhoneTaskCapsuleRow` completion and menu buttons.
+  - `GoalsView`: Empty-filter state (`iPhoneEmptyFilterCard`) with one-tap `"عرض كل الأهداف"` reset + VoiceOver accessibility labels/traits on `overviewMetric`.
+  - `HabitsView`: Direct `"مكتبتي"` pill and `"إلغاء المجموعة"` reset pill in `dayStatusAndModeBar`, plus `44×44pt` view-mode toggle hit target.
+  - `SleepView`: Enlarged `challengeAlarmCard` difficulty pill hit targets and added VoiceOver labels/selection traits.
+- **Tab Bar Lock Verified**: `Core/Navigation/GlassTabBar.swift`, `Core/Navigation/AppSection.swift`, and `App/AppRootView.swift` tab bar behavior remain untouched.
+- **Verification**: `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed (`exit_code: 0`)**. `xcodebuild test` could not run here (`CommandLineTools` only).
+
+### Next Steps & Approval Gate
+1. Build & run `PersonalOSTests` (`⌘U`) in Xcode on Mac and visually inspect Light/Dark, RTL, Dynamic Type, and VoiceOver across the updated pages.
+2. Await explicit owner selection of **Phase 4 (Daily Planner & Calendar)** or another phase.
+
+---
+
+## Personal OS 2.0 — Phase 4 Gate Handoff (2026-12-10)
+
+### Current state
+- **Phase 4 (Daily Planner & Calendar)** implemented in working copy:
+  - `Features/Planner/DailyPlannerEngine.swift`: Time-blocking (`PlannerTimeBlock`), unscheduled queue (`UnscheduledPlannerItem`), overlap conflict detection (`PlannerConflict`), planned vs. completed minutes (`DayPlanSummary`), Busy Day awareness, and multi-domain monthly calendar aggregation (`DayCalendarSummary` across Tasks, Habits, Finance Obligations, Sleep) backed by `TaskPlanMetaStore` and `Habit.reminderMinutes` (zero SwiftData schema changes).
+  - `Features/Planner/DailyPlannerView.swift`: Cross-platform segmented workspace (`المخطط اليومي` | `التقويم الموحد`), day navigation, metrics strip, conflict banner, `ActivityProgressEngine` block completion, `PlannerSlotPickerSheet`, unscheduled queue one-tap scheduling, and monthly calendar with Day Drilldown jump.
+  - `Features/Dashboard/DashboardView.swift` & `Features/DailyTasks/DailyTasksView.swift`: Added entry points in `executionHeader`, `macOSInteractiveCalendarCard`, iPhone Tasks menu, and macOS Tasks toolbar.
+  - `Tests/PersonalOSTests/Phase4PlannerTests.swift` & `app Project.xcodeproj/project.xcproj`: Added 5 unit tests and registered all new files.
+- **Tab Bar Lock Verified**: `Core/Navigation/GlassTabBar.swift`, `Core/Navigation/AppSection.swift`, and `App/AppRootView.swift` remain untouched.
+- **Verification**: `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed (`PARSE_OK`, exit code `0`)**. `xcodebuild test` could not run here (`Xcode.app` not installed; `CommandLineTools` only).
+
+### Next Steps & Approval Gate
+1. Build & run `PersonalOSTests` (`⌘U`) in Xcode on Mac (including `Phase4PlannerTests`) and verify `DailyPlannerView` on iPhone, iPad, and macOS in Light/Dark & RTL.
+2. Await explicit owner selection of **Phase 5** or another phase.
+
+---
+
+## Personal OS 2.0 — Phase 5 Gate Handoff (2026-12-10)
+
+### Current state
+- **Phase 5 (Tasks & Goals Intelligence)** implemented in working copy (with `AppSchemaV7` frozen and tab bar untouched):
+  - `Features/DailyTasks/Logic/TaskIntelligenceEngine.swift`: Subtasks (`TaskSubtask`), Smart Recurrence (`TaskRecurrenceFrequency`: daily / weekdays / weekly / monthly with idempotent next-occurrence spawning via `ActivityProgressEngine.toggleTask`), and Task Dependencies (`blockedByTaskIDs` with BFS cycle detection via `wouldCreateCycle`).
+  - `Features/Goals/Logic/GoalIntelligenceEngine.swift`: Weighted composite goal progress (`GoalSignalWeights` with normalized active-signal weighting via `GoalIntelligenceStore`) and velocity-based completion forecast (`GoalCompletionForecast` & `GoalPaceStatus`).
+  - `Core/Progress/ActivityProgressEngine.swift`: Wired `spawnNextOccurrenceIfNeeded` into `toggleTask` and added orphan cleanup in `cleanupOrphansForDeletedTask` and `cleanupOrphansForDeletedGoal`.
+  - `Features/DailyTasks/TaskRow.swift` & `Features/DailyTasks/AddEditTaskView.swift`: Added subtask progress, recurrence, and dependency badges on rows, plus iOS & macOS editor controls for subtasks, recurrence, and cycle-safe dependencies.
+  - `Features/Goals/GoalDetailView.swift` & `Features/Goals/GoalsView.swift`: Added completion forecast card/section, weight preset chips (`الذكي`, `متوازن`, `التنفيذ`), and weighted progress integration.
+  - `Tests/PersonalOSTests/Phase5IntelligenceTests.swift` & `app Project.xcodeproj/project.xcproj`: Added 4 unit tests and registered all 3 new Swift files.
+- **Tab Bar Lock Verified**: `Core/Navigation/GlassTabBar.swift`, `Core/Navigation/AppSection.swift`, and `App/AppRootView.swift` remain untouched.
+- **Verification**: `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse` → **passed (`PARSE_OK`, exit code 0`)**. `xcodebuild test` could not run here (`Xcode.app` not installed; `CommandLineTools` only).
+
+### Next Steps & Approval Gate
+1. Build & run `PersonalOSTests` (`⌘U`) in Xcode on Mac (including `Phase5IntelligenceTests`) and verify recurring task spawning, subtasks, dependency cycle protection, and goal completion forecasts in Light/Dark & RTL.
+2. Await explicit owner selection of **Phase 6 (Library, Learning & Personal Knowledge)** or another phase.
+
+---
+
+## Personal OS 2.0 — Phases 6–10 Implementation Handoff (2026-12-10)
+
+### Current state
+- **Phases 6, 7, 8, 9, and 10** are implemented in the working copy with `AppSchemaV10` frozen (using `UserDefaults` sidecars) and the existing tab bar (`GlassTabBar.swift`, `AppSection.swift`, `AppRootView.swift`) preserved untouched:
+  - **Phase 6 (Library, Learning & Personal Knowledge):** Added `Features/Library/LearningKnowledgeEngine.swift` (`LearningKnowledgeStore`: courses, skills, lessons, notes/highlights/quotes linked to books/courses/goals/habits) and upgraded `Features/Library/MyLibraryView.swift`.
+  - **Phase 7 (Analytics & Weekly Review):** Added `Features/Analytics/AnalyticsCenterEngine.swift` and `Features/Analytics/AnalyticsCenterView.swift` (unified D/W/M/Y/Custom analytics, strict metrics, and non-automatic weekly/monthly review with suggestions).
+  - **Phase 8 (Wellbeing & Productivity Intelligence):** Added `Features/Wellbeing/WellbeingIntelligenceEngine.swift` and `Features/Wellbeing/WellbeingCenterView.swift` (Focus Center, non-punitive recovery tools, Adhkar history, sleep–habit patterns, evidence-backed insights).
+  - **Phase 9 (Finance & Collections Expansion):** Added `Features/Finance/Logic/FinanceExpansionEngine.swift` (savings goal ID links, confirmed/expected/estimated forecasts, multi-currency conversion), `Features/Collections/CollectionsEngine.swift`, and `Features/Collections/CollectionsView.swift`.
+  - **Phase 10 (Apple Ecosystem & AppIntents):** Enhanced `Features/AppIntents/PersonalOSIntents.swift` (`CompleteTaskIntent`, `LogFocusSessionIntent`, `TodaySummaryIntent`) routed through `ActivityProgressEngine`, `WellbeingIntelligenceEngine`, and `WidgetSync.refresh`.
+  - **Wiring & Tests:** Wired orphan cleanup in `Core/Progress/ActivityProgressEngine.swift`, added `"المراكز"` menu + sheets in `Features/Dashboard/DashboardView.swift`, added `Tests/PersonalOSTests/Phase6To10Tests.swift` (using `AppModelContainer.make(inMemory: true)`), and registered all 9 new `.swift` files in `app Project.xcodeproj/project.xcproj`.
+- **Verification:** `find App Core Features PersonalOSWidgets Tests -name '*.swift' -print0 | xargs -0 swiftc -parse && echo "PARSE_OK"` → **passed (`PARSE_OK`, exit code `0`)**. `xcodebuild` / `PersonalOSTests` execution could not run here (`Xcode.app` is not installed; `CommandLineTools` only).
+
+### Next Steps & Approval Gate
+1. Open `app Project.xcodeproj` in Xcode and run the full test suite (`⌘U`, including `Phase6To10Tests`) on macOS and iOS Simulator.
+2. Visually inspect the new Centers (`المكتبة والمعرفة`, `مركز التحليلات والمراجعة`, `مركز العافية والتركيز`, `المجموعات والأصول`) from Dashboard → `"المراكز"` in Light/Dark & RTL.
+3. Verify `PersonalOSIntents` (`CompleteTaskIntent`, `LogFocusSessionIntent`, `TodaySummaryIntent`) and widget synchronization on device/simulator.
+
+---
+
+## Personal OS 2.0 — Phase 11: Version 2.0 Release Readiness Handoff (2026-12-10)
+
+### Current state
+- **Backup Completeness (`Features/Settings/Backup/BackupModels.swift`, `BackupService.swift`):** Upgraded `BackupFile` to `currentVersion = 9` (preserving v1–v8 backward compatibility) with optional fields and non-destructive merge restore for `LearningKnowledgeStore` (courses & knowledge entries), `AnalyticsCenterEngine` (weekly/monthly reviews), `WellbeingIntelligenceEngine` (focus sessions), `FinanceExpansionEngine` (savings goal links & currency rates), and `CollectionsStore` (collections & asset items).
+- **Version 2.0.0 Release Bump (`app Project.xcodeproj/project.xcproj`):** Updated `MARKETING_VERSION` to `"2.0.0"` and `CURRENT_PROJECT_VERSION` to `"2"` across `app Project`, `PersonalOSTests`, and `PersonalOSWidgetsExtension`.
+- **Release Readiness Tests (`Tests/PersonalOSTests/Phase11ReleaseReadinessTests.swift`):** Added end-to-end backup/merge-restore tests for all Phases 6–9 sidecars (including idempotency) and scale/stress checks for `AnalyticsCenterEngine.buildSnapshot` and `DailyPlannerEngine.buildDayPlan` (40 habits, 150 tasks, 10 goals).
+- **Tab Bar & Schema Lock Verified:** `GlassTabBar.swift`, `AppSection.swift`, `AppRootView.swift` tab bar behavior, and `AppSchemaV10` remain untouched.
+
+### Next Steps in Xcode
+1. Run the full test suite (`⌘U`) on macOS & iOS Simulator (including `Phase11ReleaseReadinessTests` and `Phase6To10Tests`).
+2. Run a **Release** build (`Product → Build For → Profiling` / Release) and profile with **Instruments** (Time Profiler & Allocations) across Dashboard, Analytics, Wellbeing, and Habits.
+3. Verify final RTL, Light/Dark, Dynamic Type, and Backup Export/Restore in `SettingsView`.

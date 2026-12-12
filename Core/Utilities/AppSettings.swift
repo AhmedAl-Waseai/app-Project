@@ -3,9 +3,12 @@ import SwiftUI
 /// مفاتيح الإعدادات المشتركة، حتى تقرأها `AppColors` وواجهة الإعدادات.
 nonisolated enum AppSettingsKeys {
     static let accent = "appAccent"
+    static let visualTheme = "appVisualTheme"
+    static let colorIdentity = "appColorIdentity"
     static let appearance = "appAppearance"
     static let textSize = "appTextSize"
     static let language = "appLanguage"
+    static let userDisplayName = "userDisplayName"
     static let onboarding = "hasCompletedOnboarding"
     /// بداية اليوم (بالثواني) الذي فُعّل فيه «يوم مزدحم»، فيُلغى تلقائياً في اليوم التالي.
     static let busyDayStamp = "busyDayStamp"
@@ -21,6 +24,7 @@ nonisolated enum AppSettingsKeys {
     static let quietEndMinutes = "quietEndMinutes"
     /// تخصيص الترتيب والمظهر وأيقونة التطبيق.
     static let sectionOrder = "appSectionOrder"
+    static let pinnedWorkspaces = "appPinnedWorkspaces"
     static let dashboardCardOrder = "appDashboardCardOrder"
     static let hiddenDashboardCards = "appHiddenDashboardCards"
     static let selectedAppIcon = "appSelectedIconName"
@@ -29,6 +33,47 @@ nonisolated enum AppSettingsKeys {
     static let financeCurrencyCode = "financeCurrencyCode"
     static let financeEmergencyTarget = "financeEmergencyTarget"
     static let financeHasCompletedSetup = "financeHasCompletedSetup"
+    /// خصوصية المالية والودجت والمراجعة الأسبوعية.
+    static let financePrivacyLockEnabled = "financePrivacyLockEnabled"
+    static let financeHideAmounts = "financeHideAmounts"
+    /// F3: تذكيرات الالتزامات المالية.
+    static let financeObligationRemindersEnabled = "financeObligationRemindersEnabled"
+    static let financeObligationReminderDaysBefore = "financeObligationReminderDaysBefore"
+    static let financeObligationReminderMinutes = "financeObligationReminderMinutes"
+    static let financeObligationReminderIncludeAmount = "financeObligationReminderIncludeAmount"
+    static let widgetHideTitles = "widgetHideTitles"
+    static let weeklyReviewDismissedWeek = "weeklyReviewDismissedWeek"
+    static let weeklyReviewRestWeekday = "weeklyReviewRestWeekday"
+    /// حالة مساحة عمل macOS: المفضلة، طي المجموعات، وآخر قسم مفتوح.
+    static let macSidebarPinnedSections = "macSidebarPinnedSections"
+    static let macSidebarCollapsedGroups = "macSidebarCollapsedGroups"
+    static let macSidebarVisible = "macSidebarVisible"
+    static let macLastSection = "macLastSection"
+    /// إظهار/إخفاء Inspector لكل وحدة على macOS (يُحفظ بين الجلسات).
+    static let macTasksInspectorVisible = "macTasksInspectorVisible"
+    static let macHabitsInspectorVisible = "macHabitsInspectorVisible"
+    static let macGoalsInspectorVisible = "macGoalsInspectorVisible"
+    static let macLibraryInspectorVisible = "macLibraryInspectorVisible"
+    static let macCollectionsInspectorVisible = "macCollectionsInspectorVisible"
+    static let macPlannerInspectorVisible = "macPlannerInspectorVisible"
+    /// تفضيلات الجداول والعرض على macOS (D3-B).
+    static let macTasksViewMode = "macTasksViewMode"
+    static let macGoalsViewMode = "macGoalsViewMode"
+    static let macHabitsViewMode = "macHabitsViewMode"
+    static let macTasksTableColumns = "macTasksTableColumns"
+    static let macGoalsTableColumns = "macGoalsTableColumns"
+    static let macHabitsTableColumns = "macHabitsTableColumns"
+    /// أصوات الإشعارات وأذكار الصباح والمساء.
+    static let notificationSoundID = "appNotificationSoundID"
+    static let adhkarNotificationSoundID = "appAdhkarNotificationSoundID"
+    static let adhkarMorningEnabled = "adhkarMorningEnabled"
+    static let adhkarMorningMinutes = "adhkarMorningMinutes"
+    static let adhkarEveningEnabled = "adhkarEveningEnabled"
+    static let adhkarEveningMinutes = "adhkarEveningMinutes"
+    /// Phase 5B–5C: الهدف الرئيسي المثبت، تفضيلات طي فترات اليوم، وبداية الأسبوع.
+    static let pinnedMainGoalID = "appPinnedMainGoalID"
+    static let dashboardCollapsedTimelinePeriods = "dashboardCollapsedTimelinePeriods"
+    static let weekStartWeekdayOverride = "appWeekStartWeekdayOverride"
 }
 
 nonisolated enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
@@ -113,6 +158,41 @@ enum AppTextSize: String, CaseIterable, Identifiable {
         case .standard: .large
         case .large:    .xLarge
         case .xlarge:   .xxLarge
+        }
+    }
+}
+
+/// الثيم البصري للتطبيق (الشكل والسطوح والأيقونات)، منفصل عن الوضع الفاتح/الداكن.
+enum AppVisualTheme: String, CaseIterable, Identifiable, Sendable {
+    case classic
+    case frost
+    case aurora
+
+    var id: String { rawValue }
+
+    var title: String {
+        let isEnglish = AppLanguage.current() == .english
+        switch self {
+        case .classic: return isEnglish ? "Classic" : "كلاسيك"
+        case .frost:   return isEnglish ? "Frost" : "صقيع"
+        case .aurora:  return isEnglish ? "Aurora" : "أورورا"
+        }
+    }
+
+    var subtitle: String {
+        let isEnglish = AppLanguage.current() == .english
+        switch self {
+        case .classic: return isEnglish ? "Original calm surface" : "المظهر الحالي الهادئ"
+        case .frost:   return isEnglish ? "Bright frosted cards & pills" : "بطاقات صقيعية ناعمة وحواف مستديرة"
+        case .aurora:  return isEnglish ? "Flowing aurora glass" : "زجاج متوهج فوق خلفية شفقية"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .classic: "square.grid.2x2"
+        case .frost:   "snowflake"
+        case .aurora:  "sparkles"
         }
     }
 }

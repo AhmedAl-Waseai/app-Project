@@ -1,20 +1,35 @@
 import SwiftUI
 
-/// التدرجات اللونية المعتمدة في هوية «ضباب الواحة والصنوبر العميق» (Oasis Mist & Deep Pine).
+/// التدرجات اللونية المعتمدة والمتكيّفة مع الهوية اللونية المختارة.
 enum AppGradient {
-    static let heroDarkEnd = Color(red: 0.051, green: 0.067, blue: 0.067)
-    static let heroEmberMid = Color(red: 0.086, green: 0.365, blue: 0.310)
-    static let heroAmberGlow = Color(red: 0.851, green: 0.510, blue: 0.169)
-
     static var hero: LinearGradient {
         LinearGradient(
             colors: [
                 AppColors.accent,
-                AppColors.signalTeal,
-                AppColors.luminousAmber.opacity(0.75)
+                AppColors.secondaryAccent,
+                AppColors.luminousAmber.opacity(0.80)
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
+        )
+    }
+
+    /// تدرج قوس قزح المتعدد الألوان لحلقات التقدم وأشرطة الإنجاز.
+    static var rainbowProgress: LinearGradient {
+        LinearGradient(
+            colors: AppTheme.current.colorIdentity.rainbowProgressColors,
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    static var rainbowAngular: AngularGradient {
+        let colors = AppTheme.current.colorIdentity.rainbowProgressColors
+        return AngularGradient(
+            colors: colors + [colors.first ?? AppColors.accent],
+            center: .center,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(270)
         )
     }
 
@@ -22,9 +37,9 @@ enum AppGradient {
     static var oasisBackdrop: LinearGradient {
         LinearGradient(
             colors: [
-                AppColors.accent.opacity(0.11),
-                AppColors.signalTeal.opacity(0.05),
-                AppColors.luminousAmber.opacity(0.05)
+                AppColors.accent.opacity(0.16),
+                AppColors.secondaryAccent.opacity(0.08),
+                AppColors.goalPlum.opacity(0.06)
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -35,7 +50,7 @@ enum AppGradient {
         LinearGradient(
             colors: [
                 Color(red: 0.851, green: 0.510, blue: 0.169),
-                Color(red: 0.055, green: 0.486, blue: 0.400)
+                AppColors.accent
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -45,7 +60,7 @@ enum AppGradient {
     static var reportSummary: LinearGradient { hero }
 
     static var tabBarSelection: LinearGradient {
-        linear([AppColors.accent, AppColors.signalTeal])
+        linear([AppColors.accent, AppColors.secondaryAccent])
     }
 
     static var onboardingWelcome: [Color] { [AppColors.brightTeal, AppColors.luminousAmber] }

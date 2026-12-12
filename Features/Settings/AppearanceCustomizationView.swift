@@ -92,8 +92,12 @@ struct AppearanceCustomizationView: View {
 
     // MARK: - 2. Theme & Colors
 
+    @AppStorage(AppSettingsKeys.userDisplayName) private var userDisplayName: String = ""
+
     private var themeAndColorsSection: some View {
         Section {
+            VisualThemePickerRow()
+
             Picker("الوضع", selection: appearanceBinding) {
                 ForEach(AppAppearance.allCases) { item in
                     Text(item.title).tag(item)
@@ -101,15 +105,38 @@ struct AppearanceCustomizationView: View {
             }
             .pickerStyle(.segmented)
 
+            HStack {
+                Label("اسم الترحيب", systemImage: "person.text.rectangle")
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 12)
+                TextField("مثال: عمار", text: $userDisplayName)
+                    .multilineTextAlignment(.trailing)
+                    .font(.subheadline)
+            }
+
             VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                Text("لون التمييز")
+                Text("هوية الألوان الكاملة")
+                    .font(.subheadline.weight(.semibold))
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(AppColorIdentity.allCases) { identity in
+                            colorIdentityCard(identity)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                Text("تخصيص لون التمييز (اختياري)")
                     .font(.subheadline.weight(.medium))
 
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 50), spacing: AppSpacing.sm)],
                     spacing: AppSpacing.sm
                 ) {
-                    accentButton(name: "", color: AppColors.pineJade, title: "افتراضي")
+                    accentButton(name: "", color: theme.colorIdentity.accent, title: "لون الهوية")
 
                     ForEach(AppPalette.allCases) { palette in
                         accentButton(name: palette.rawValue, color: palette.color, title: palette.title)
@@ -118,10 +145,94 @@ struct AppearanceCustomizationView: View {
                 .padding(.vertical, AppSpacing.xs)
             }
         } header: {
-            Text("المظهر والألوان")
+            Text("المظهر والهوية اللونية")
         } footer: {
-            Text("اختر الوضع الفاتح أو الداكن أو التلقائي مع لون التمييز المفضل لديك.")
+            Text("اختر الهوية اللونية الكاملة لتغيير خلفية التطبيق والبطاقات والتوهج بالكامل، أو خصّص لون التمييز فقط.")
         }
+    }
+
+    private func colorIdentityCard(_ identity: AppColorIdentity) -> some View {
+        let isSelected = theme.colorIdentity == identity
+
+        return Button {
+            withAnimation(.snappy) {
+                theme.colorIdentityRaw = identity.rawValue
+                theme.accentName = ""
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [identity.darkBackgroundTop, identity.darkBackgroundMid, identity.darkBackgroundBottom],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 108, height: 74)
+                        .overlay(alignment: .bottom) {
+                            HStack(spacing: 3) {
+                                ForEach(Array(identity.previewSwatches.enumerated()), id: \.offset) { _, swatch in
+                                    Capsule()
+                                        .fill(swatch)
+                                        .frame(height: 12)
+                                }
+                            }
+                            .padding(6)
+                            .background(identity.darkCardSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(identity.accent.opacity(0.45), lineWidth: 0.75)
+                            }
+                            .padding(6)
+                        }
+                        .overlay(alignment: .topLeading) {
+                            Circle()
+                                .trim(from: 0, to: 0.78)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [identity.secondaryAccent, identity.accent],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    style: StrokeStyle(lineWidth: 3.2, lineCap: .round)
+                                )
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 18, height: 18)
+                                .padding(8)
+                        }
+
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white, identity.accent)
+                            .padding(5)
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isSelected ? identity.accent : Color.primary.opacity(0.14), lineWidth: isSelected ? 2 : 0.75)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(identity.title)
+                        .font(.caption.weight(isSelected ? .bold : .semibold))
+                        .foregroundStyle(isSelected ? identity.accent : Color.primary)
+                        .lineLimit(1)
+
+                    Text(identity.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(AppColors.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 108, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("هوية \(identity.title)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func accentButton(name: String, color: Color, title: String) -> some View {
@@ -196,9 +307,17 @@ struct AppearanceCustomizationView: View {
                         Text(section.title)
                             .font(.subheadline.weight(.semibold))
 
-                        Text(isPrimary ? "في الشريط السفلي" : "في قائمة المزيد")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isPrimary ? AppColors.accent : AppColors.secondaryText)
+                        Text(
+                            index == 0
+                                ? "الشريط الرئيسي · وزر العودة من المجموعة الثانية"
+                                : isPrimary
+                                    ? "في الشريط الرئيسي"
+                                    : index == 3
+                                        ? "المجموعة الثانية · وزر التبديل من الشريط الرئيسي"
+                                        : "في المجموعة الثانية"
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isPrimary || index == 3 ? AppColors.accent : AppColors.secondaryText)
                     }
 
                     Spacer(minLength: 4)
@@ -231,7 +350,7 @@ struct AppearanceCustomizationView: View {
         } header: {
             Text("ترتيب شريط التنقل")
         } footer: {
-            Text("أول 3 أقسام تظهر مباشرة في الشريط السفلي على iPhone، والباقي يظهر في قائمة «المزيد» مع زر الإعدادات. في Mac ينعكس نفس الترتيب على القائمة الجانبية.")
+            Text("أول 3 أقسام تظهر في الشريط الرئيسي، والقسم الرابع يظهر كزر تبديل يفتح صفحته والمجموعة الثانية. وعند الانتقال للمجموعة الثانية يظهر القسم الأول كزر للعودة إليه وإلى الشريط الرئيسي. في Mac ينعكس نفس الترتيب على القائمة الجانبية.")
         }
     }
 
@@ -521,12 +640,17 @@ struct AppearanceCustomizationView: View {
 
     private func sectionTint(for section: AppSection) -> Color {
         switch section {
-        case .dashboard: AppColors.accent
-        case .tasks:     AppColors.electricIndigo
-        case .habits:    AppColors.brightTeal
-        case .finance:   AppColors.financeSage
-        case .sleep:     AppColors.sleepIndigo
-        case .goals:     AppColors.goalPlum
+        case .dashboard:   AppColors.accent
+        case .planner:     DesignTokens.DomainColor.planner.color
+        case .tasks:       AppColors.electricIndigo
+        case .habits:      AppColors.brightTeal
+        case .goals:       AppColors.goalPlum
+        case .analytics:   DesignTokens.DomainColor.analytics.color
+        case .sleep:       AppColors.sleepIndigo
+        case .finance:     AppColors.financeSage
+        case .library:     DesignTokens.DomainColor.library.color
+        case .wellbeing:   DesignTokens.DomainColor.wellbeing.color
+        case .collections: DesignTokens.DomainColor.collections.color
         }
     }
 

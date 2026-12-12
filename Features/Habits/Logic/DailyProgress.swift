@@ -35,9 +35,11 @@ struct HabitCompletionSummary {
 
 extension Sequence where Element == Habit {
     /// تقدّم عادات يوم منطقي معيّن (المجدولة والموجودة في ذلك اليوم فقط)
-    func dailyProgress(on day: DayKey) -> DailyProgress {
+    func dailyProgress(on day: DayKey, defaults: UserDefaults = .standard) -> DailyProgress {
         let scheduled = filter {
-            $0.existed(on: day) && $0.isScheduled(on: day)
+            !HabitManagementPersistence.isArchived($0.id, defaults: defaults)
+                && $0.existed(on: day)
+                && $0.isScheduled(on: day)
         }
         let done = scheduled.filter {
             $0.isCompleted(on: day)

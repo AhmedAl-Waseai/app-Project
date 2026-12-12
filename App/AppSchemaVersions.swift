@@ -102,8 +102,181 @@ enum AppSchemaV5: VersionedSchema {
 }
 
 /// النسخة 6: محرك المالية المتقدم (الحسابات، التصنيفات، المعاملات، حالة اليوم، القواعد الذكية، الميزانيات، والالتزامات).
+///
+/// مُجمّدة عمداً: V7 أضافت حقول الالتزام الذكية، فبقيت نسخة V6 من
+/// `FinanceObligation` هنا بالشكل القديم حتى تبقى المخازن القديمة قابلة للفتح.
 enum AppSchemaV6: VersionedSchema {
     nonisolated static let versionIdentifier = Schema.Version(6, 0, 0)
+
+    nonisolated static var models: [any PersistentModel.Type] {
+        [
+            Habit.self, HabitLog.self, HabitSchedulePeriod.self, ItemGroup.self,
+            DailyTask.self, Goal.self, GoalTaskLink.self,
+            HabitConfig.self, HabitProgressEntry.self, TaskMeta.self,
+            SleepLog.self, SleepSchedule.self, SleepHabitLink.self,
+            FinanceAccount.self, FinanceCategory.self, AppSchemaV7.FinanceTransaction.self,
+            FinanceDayStatus.self, FinanceCategorizationRule.self, FinanceBudget.self,
+            AppSchemaV6.FinanceObligation.self
+        ]
+    }
+
+    /// نسخة مجمّدة من نموذج الالتزام كما كان في V6 (قبل حقول F3).
+    @Model
+    final class FinanceObligation {
+        var id: UUID = UUID()
+        var title: String = ""
+        var amount: Double = 0
+        var dueDate: Date = Date.now
+        var categoryID: UUID? = nil
+        var isPaid: Bool = false
+        var createdAt: Date = Date.now
+
+        init(
+            id: UUID = UUID(),
+            title: String,
+            amount: Double,
+            dueDate: Date = .now,
+            categoryID: UUID? = nil,
+            isPaid: Bool = false,
+            createdAt: Date = .now
+        ) {
+            self.id = id
+            self.title = title
+            self.amount = max(0, amount)
+            self.dueDate = dueDate
+            self.categoryID = categoryID
+            self.isPaid = isPaid
+            self.createdAt = createdAt
+        }
+    }
+}
+
+/// النسخة 7: الالتزامات الذكية (الدفع، الحساب، التكرار، ومنع التوليد المزدوج).
+///
+/// مُجمّدة عمداً بقائمة صريحة: V8 أضافت حقلي التكرار على `FinanceTransaction` ونموذج `FinanceRecurringRule`.
+enum AppSchemaV7: VersionedSchema {
+    nonisolated static let versionIdentifier = Schema.Version(7, 0, 0)
+
+    nonisolated static var models: [any PersistentModel.Type] {
+        [
+            Habit.self, HabitLog.self, HabitSchedulePeriod.self, ItemGroup.self,
+            DailyTask.self, Goal.self, GoalTaskLink.self,
+            HabitConfig.self, HabitProgressEntry.self, TaskMeta.self,
+            SleepLog.self, SleepSchedule.self, SleepHabitLink.self,
+            FinanceAccount.self, FinanceCategory.self, AppSchemaV7.FinanceTransaction.self,
+            FinanceDayStatus.self, FinanceCategorizationRule.self, FinanceBudget.self,
+            FinanceObligation.self
+        ]
+    }
+
+    /// نسخة مجمّدة من نموذج المعاملة كما كان في V6–V7 (قبل حقول F4 `recurringRuleID` و`generatedKey`).
+    @Model
+    final class FinanceTransaction {
+        var id: UUID = UUID()
+        var typeRaw: String = FinanceTransactionType.expense.rawValue
+        var statusRaw: String = FinanceConfirmationStatus.confirmed.rawValue
+        var amount: Double = 0
+        var date: Date = Date.now
+        var dayKey: String = ""
+        var title: String = ""
+        var notes: String = ""
+        var categoryID: UUID? = nil
+        var subcategoryName: String = ""
+        var accountID: UUID? = nil
+        var targetAccountID: UUID? = nil
+        var workType: String = ""
+        var jobsCount: Int? = nil
+        var hoursWorked: Double? = nil
+        var wasAutoCategorized: Bool = false
+        var createdAt: Date = Date.now
+        var updatedAt: Date = Date.now
+
+        init(
+            id: UUID = UUID(),
+            type: FinanceTransactionType,
+            status: FinanceConfirmationStatus = .confirmed,
+            amount: Double,
+            date: Date = .now,
+            dayKey: String? = nil,
+            title: String,
+            notes: String = "",
+            categoryID: UUID? = nil,
+            subcategoryName: String = "",
+            accountID: UUID? = nil,
+            targetAccountID: UUID? = nil,
+            workType: String = "",
+            jobsCount: Int? = nil,
+            hoursWorked: Double? = nil,
+            wasAutoCategorized: Bool = false,
+            createdAt: Date = .now,
+            updatedAt: Date = .now
+        ) {
+            self.id = id
+            self.typeRaw = type.rawValue
+            self.statusRaw = status.rawValue
+            self.amount = max(0, amount)
+            self.date = date
+            self.dayKey = dayKey ?? DayKey(date: date, timeZone: Calendar.gregorian().timeZone).rawValue
+            self.title = title
+            self.notes = notes
+            self.categoryID = categoryID
+            self.subcategoryName = subcategoryName
+            self.accountID = accountID
+            self.targetAccountID = targetAccountID
+            self.workType = workType
+            self.jobsCount = jobsCount
+            self.hoursWorked = hoursWorked
+            self.wasAutoCategorized = wasAutoCategorized
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt
+        }
+    }
+}
+
+/// النسخة 8 (F4): المعاملات المتكررة (`FinanceRecurringRule` وحقول التوليد في `FinanceTransaction`).
+///
+/// مُجمّدة عمداً بقائمة صريحة: V9 أضافت كيانات الديون والسلف.
+enum AppSchemaV8: VersionedSchema {
+    nonisolated static let versionIdentifier = Schema.Version(8, 0, 0)
+
+    nonisolated static var models: [any PersistentModel.Type] {
+        [
+            Habit.self, HabitLog.self, HabitSchedulePeriod.self, ItemGroup.self,
+            DailyTask.self, Goal.self, GoalTaskLink.self,
+            HabitConfig.self, HabitProgressEntry.self, TaskMeta.self,
+            SleepLog.self, SleepSchedule.self, SleepHabitLink.self,
+            FinanceAccount.self, FinanceCategory.self, FinanceTransaction.self,
+            FinanceDayStatus.self, FinanceCategorizationRule.self, FinanceBudget.self,
+            FinanceObligation.self, FinanceRecurringRule.self
+        ]
+    }
+}
+
+/// النسخة 9 (F5): الديون والسلف (`FinanceDebt`, `FinanceDebtPayment`).
+///
+/// مُجمّدة عمداً بقائمة صريحة: V10 أضافت أهداف الادخار.
+enum AppSchemaV9: VersionedSchema {
+    nonisolated static let versionIdentifier = Schema.Version(9, 0, 0)
+
+    nonisolated static var models: [any PersistentModel.Type] {
+        [
+            Habit.self, HabitLog.self, HabitSchedulePeriod.self, ItemGroup.self,
+            DailyTask.self, Goal.self, GoalTaskLink.self,
+            HabitConfig.self, HabitProgressEntry.self, TaskMeta.self,
+            SleepLog.self, SleepSchedule.self, SleepHabitLink.self,
+            FinanceAccount.self, FinanceCategory.self, FinanceTransaction.self,
+            FinanceDayStatus.self, FinanceCategorizationRule.self, FinanceBudget.self,
+            FinanceObligation.self, FinanceRecurringRule.self,
+            FinanceDebt.self, FinanceDebtPayment.self
+        ]
+    }
+}
+
+/// النسخة 10 (F6): أهداف الادخار (`FinanceSavingsGoal`).
+///
+/// إضافية فقط: كل الحقول لها قيم افتراضية، والانتقال من V9 خفيف.
+enum AppSchemaV10: VersionedSchema {
+    nonisolated static let versionIdentifier = Schema.Version(10, 0, 0)
 
     nonisolated static var models: [any PersistentModel.Type] {
         AppSchema.models
@@ -112,7 +285,11 @@ enum AppSchemaV6: VersionedSchema {
 
 enum AppMigrationPlan: SchemaMigrationPlan {
     nonisolated static var schemas: [any VersionedSchema.Type] {
-        [AppSchemaV1.self, AppSchemaV2.self, AppSchemaV3.self, AppSchemaV4.self, AppSchemaV5.self, AppSchemaV6.self]
+        [
+            AppSchemaV1.self, AppSchemaV2.self, AppSchemaV3.self, AppSchemaV4.self,
+            AppSchemaV5.self, AppSchemaV6.self, AppSchemaV7.self, AppSchemaV8.self,
+            AppSchemaV9.self, AppSchemaV10.self
+        ]
     }
 
     nonisolated static var stages: [MigrationStage] {
@@ -140,6 +317,22 @@ enum AppMigrationPlan: SchemaMigrationPlan {
             .lightweight(
                 fromVersion: AppSchemaV5.self,
                 toVersion: AppSchemaV6.self
+            ),
+            .lightweight(
+                fromVersion: AppSchemaV6.self,
+                toVersion: AppSchemaV7.self
+            ),
+            .lightweight(
+                fromVersion: AppSchemaV7.self,
+                toVersion: AppSchemaV8.self
+            ),
+            .lightweight(
+                fromVersion: AppSchemaV8.self,
+                toVersion: AppSchemaV9.self
+            ),
+            .lightweight(
+                fromVersion: AppSchemaV9.self,
+                toVersion: AppSchemaV10.self
             )
         ]
     }

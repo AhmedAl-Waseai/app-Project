@@ -51,3 +51,15 @@ Instead of wrapping every list item in a heavy 20pt-radius card with drop shadow
 - **Habits:** Compact progress strip + `.insetGrouped` list of `HabitRow`s (`44×44pt` completion button, streak, `"عوّض"` repair, 7-day mini ring). Tap row for `HabitHistoryView`.
 - **Tasks:** Compact progress strip + inline Quick-Add + `Today / Overdue / Upcoming / Completed / All` segmented filter + `.insetGrouped` `TaskRow`s with due date & goal pills.
 - **Goals:** Compact overview strip (`نشطة / متأخرة / مكتملة`) + vertical time-horizon timeline (`متأخرة`, `هذا الأسبوع`, `هذا الشهر`, `لاحقاً`, `بلا موعد محدد`, `مكتملة`).
+
+---
+
+## 4. Phase 11 Visual Themes (`AppVisualTheme`: Classic, Frost, Aurora)
+
+Three user-selectable visual themes live in `Core/DesignSystem/ThemeTokens.swift` and `Core/DesignSystem/AmbientBackground.swift`, switched from Settings → `"المظهر"` (`VisualThemePickerRow`) independently of Light / Dark / System `AppAppearance`:
+
+| Theme | Ambient Canvas | Cards & Panels (`appCard` / `appGroupedContainer`) | Controls & Icons |
+|---|---|---|---|
+| **Classic** | Existing `AppColorIdentity` gradient + top-trailing radial glow | `.ultraThinMaterial` + `AppColors.cardBackground`, `14pt`/`18pt` radii | Classic `PrimaryButtonStyle`/`SecondaryButtonStyle`, `CompletionButton` ring, `IconTile` |
+| **Frost** (REF-1) | Cool grey-blue canvas with soft radial white-blue light | Custom frosted surface: `.thinMaterial` + top-bright white/slate gradient, `28–30pt` radius, `1pt` top-edge white highlight, dual soft shadows (top-left light + bottom-right dark), inset pill fields | System `.buttonStyle(.glass)` / `.glassProminent`, interactive glass `CompletionButton`/`CountRingButton`, dual-layer `GlassIcon` |
+| **Aurora** (REF-2) | Steel-blue canvas with blurred indigo, pink, and white ribbons (static when Reduce Motion is on) | Strong-blur translucent glass (`24–28pt` radius) with thin light border and adaptive dark/light ink contrast | System `.buttonStyle(.glass)` / `.glassProminent`, interactive glass `CompletionButton`/`CountRingButton`, dual-layer `GlassIcon` |

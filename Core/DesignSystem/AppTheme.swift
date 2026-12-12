@@ -15,6 +15,14 @@ final class AppTheme {
         didSet { persist() }
     }
 
+    var visualThemeRaw: String {
+        didSet { persist() }
+    }
+
+    var colorIdentityRaw: String {
+        didSet { persist() }
+    }
+
     var appearanceName: String {
         didSet { persist() }
     }
@@ -24,6 +32,10 @@ final class AppTheme {
     }
 
     var sectionOrderRaw: [String] {
+        didSet { persist() }
+    }
+
+    var pinnedWorkspacesRaw: [String] {
         didSet { persist() }
     }
 
@@ -43,9 +55,12 @@ final class AppTheme {
 
     init(
         accentName: String? = nil,
+        visualThemeRaw: String? = nil,
+        colorIdentityRaw: String? = nil,
         appearanceName: String? = nil,
         textSizeName: String? = nil,
         sectionOrderRaw: [String]? = nil,
+        pinnedWorkspacesRaw: [String]? = nil,
         dashboardCardOrderRaw: [String]? = nil,
         hiddenDashboardCardsRaw: Set<String>? = nil,
         selectedAppIconRaw: String? = nil,
@@ -53,6 +68,12 @@ final class AppTheme {
     ) {
         let defaults = UserDefaults.standard
         self.accentName = accentName ?? defaults.string(forKey: AppSettingsKeys.accent) ?? ""
+        self.visualThemeRaw = visualThemeRaw
+            ?? defaults.string(forKey: AppSettingsKeys.visualTheme)
+            ?? AppVisualTheme.classic.rawValue
+        self.colorIdentityRaw = colorIdentityRaw
+            ?? defaults.string(forKey: AppSettingsKeys.colorIdentity)
+            ?? AppColorIdentity.emeraldTeal.rawValue
         self.appearanceName = appearanceName
             ?? defaults.string(forKey: AppSettingsKeys.appearance)
             ?? AppAppearance.system.rawValue
@@ -64,6 +85,11 @@ final class AppTheme {
             ?? defaults.stringArray(forKey: AppSettingsKeys.sectionOrder)
             ?? AppSection.allCases.map(\.rawValue)
         self.sectionOrderRaw = AppCustomizationLogic.normalizeSections(savedSections).map(\.rawValue)
+
+        let savedPinned = pinnedWorkspacesRaw
+            ?? defaults.stringArray(forKey: AppSettingsKeys.pinnedWorkspaces)
+            ?? [AppSection.goals.rawValue, AppSection.analytics.rawValue]
+        self.pinnedWorkspacesRaw = savedPinned
 
         let savedCards = dashboardCardOrderRaw
             ?? defaults.stringArray(forKey: AppSettingsKeys.dashboardCardOrder)
@@ -81,10 +107,17 @@ final class AppTheme {
         self.persists = persists
     }
 
-    /// Resolves the stored palette value, falling back to the asset accent.
-    /// Raw palette values are unchanged, so existing users keep their choice.
+    var visualTheme: AppVisualTheme {
+        AppVisualTheme(rawValue: visualThemeRaw) ?? .classic
+    }
+
+    var colorIdentity: AppColorIdentity {
+        AppColorIdentity(rawValue: colorIdentityRaw) ?? .emeraldTeal
+    }
+
+    /// Resolves the stored palette value, falling back to the active color identity's accent.
     var accent: Color {
-        AppPalette(rawValue: accentName)?.color ?? AppColors.pineJade
+        AppPalette(rawValue: accentName)?.color ?? colorIdentity.accent
     }
 
     var appearance: AppAppearance {
@@ -99,6 +132,23 @@ final class AppTheme {
 
     var sectionOrder: [AppSection] {
         AppCustomizationLogic.normalizeSections(sectionOrderRaw)
+    }
+
+    var pinnedWorkspaces: [AppSection] {
+        pinnedWorkspacesRaw.compactMap(AppSection.init(rawValue:)).filter(\.isWorkspaceDestination)
+    }
+
+    func isWorkspacePinned(_ section: AppSection) -> Bool {
+        pinnedWorkspacesRaw.contains(section.rawValue)
+    }
+
+    func togglePinnedWorkspace(_ section: AppSection) {
+        guard section.isWorkspaceDestination else { return }
+        if let idx = pinnedWorkspacesRaw.firstIndex(of: section.rawValue) {
+            pinnedWorkspacesRaw.remove(at: idx)
+        } else {
+            pinnedWorkspacesRaw.append(section.rawValue)
+        }
     }
 
     var primaryIOSSections: [AppSection] {
@@ -176,6 +226,8 @@ final class AppTheme {
 
     /// Restores all appearance and layout defaults.
     func reset() {
+        visualThemeRaw = AppVisualTheme.classic.rawValue
+        colorIdentityRaw = AppColorIdentity.emeraldTeal.rawValue
         accentName = ""
         appearanceName = AppAppearance.system.rawValue
         textSizeName = AppTextSize.standard.rawValue
@@ -186,9 +238,12 @@ final class AppTheme {
         guard persists else { return }
         let defaults = UserDefaults.standard
         defaults.set(accentName, forKey: AppSettingsKeys.accent)
+        defaults.set(visualThemeRaw, forKey: AppSettingsKeys.visualTheme)
+        defaults.set(colorIdentityRaw, forKey: AppSettingsKeys.colorIdentity)
         defaults.set(appearanceName, forKey: AppSettingsKeys.appearance)
         defaults.set(textSizeName, forKey: AppSettingsKeys.textSize)
         defaults.set(sectionOrderRaw, forKey: AppSettingsKeys.sectionOrder)
+        defaults.set(pinnedWorkspacesRaw, forKey: AppSettingsKeys.pinnedWorkspaces)
         defaults.set(dashboardCardOrderRaw, forKey: AppSettingsKeys.dashboardCardOrder)
         defaults.set(Array(hiddenDashboardCardsRaw), forKey: AppSettingsKeys.hiddenDashboardCards)
         defaults.set(selectedAppIconRaw, forKey: AppSettingsKeys.selectedAppIcon)
@@ -226,11 +281,13 @@ extension AppTheme {
     /// The override is only installed in Debug builds.
     static func preview(
         accent: String = AppPalette.indigo.rawValue,
+        visualTheme: AppVisualTheme = .classic,
         appearance: AppAppearance = .light,
         textSize: AppTextSize = .standard
     ) -> AppTheme {
         let theme = AppTheme(
             accentName: accent,
+            visualThemeRaw: visualTheme.rawValue,
             appearanceName: appearance.rawValue,
             textSizeName: textSize.rawValue,
             persists: false

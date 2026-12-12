@@ -219,13 +219,14 @@ enum HabitReminder {
     ) async {
         guard await isAuthorized() else { return }
         let interval = TimeInterval(max(delayMinutes, 1) * 60)
+        let isPrivate = isPrivateRecoveryHabit(habitID)
         let content = UNMutableNotificationContent()
-        content.title = "تذكير مؤجّل: «\(habitName)»"
-        content.body = "حان وقت إنجاز العادة الآن."
-        content.sound = .default
+        content.title = isPrivate ? "تذكير شخصي مؤجّل" : "تذكير مؤجّل: «\(habitName)»"
+        content.body = isPrivate ? "لديك متابعة خاصة داخل التطبيق." : "حان وقت إنجاز العادة الآن."
+        content.sound = NotificationSoundService.notificationSound(for: .general)
         content.threadIdentifier = "habits"
         content.categoryIdentifier = categoryIdentifier
-        content.userInfo = ["habitID": habitID.uuidString, "habitName": habitName]
+        content.userInfo = isPrivate ? ["habitID": habitID.uuidString] : ["habitID": habitID.uuidString, "habitName": habitName]
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
         let id = "\(snoozePrefix)\(habitID.uuidString).\(Int(now.timeIntervalSince1970))"
@@ -294,13 +295,14 @@ enum HabitReminder {
               let fireDate = fireDate(minutes: minutes, on: day, calendar: calendar),
               fireDate > now else { return }
 
+        let isPrivate = isPrivateRecoveryHabit(habit.id)
         let content = UNMutableNotificationContent()
-        content.title = "حان وقت «\(habit.name)»"
-        content.body = "خطوة صغيرة اليوم تصنع فرقاً كبيراً. اضغط لإنجاز العادة."
-        content.sound = .default
+        content.title = isPrivate ? "تذكير شخصي" : "حان وقت «\(habit.name)»"
+        content.body = isPrivate ? "لديك متابعة خاصة داخل التطبيق." : "خطوة صغيرة اليوم تصنع فرقاً كبيراً. اضغط لإنجاز العادة."
+        content.sound = NotificationSoundService.notificationSound(for: .general)
         content.threadIdentifier = "habits"
         content.categoryIdentifier = categoryIdentifier
-        content.userInfo = ["habitID": habit.id.uuidString, "habitName": habit.name]
+        content.userInfo = isPrivate ? ["habitID": habit.id.uuidString] : ["habitID": habit.id.uuidString, "habitName": habit.name]
 
         var components = calendar.dateComponents([.year, .month, .day], from: fireDate)
         components.hour = minutes / 60
@@ -375,5 +377,18 @@ enum HabitReminder {
     static func formatted(minutes: Int, locale: Locale? = nil) -> String {
         let date = date(fromMinutes: minutes)
         return date.formatted(.dateTime.hour().minute().locale(locale ?? AppLocale.current))
+    }
+
+    private static func isPrivateRecoveryHabit(
+        _ habitID: UUID,
+        isNegativeKind: Bool = false,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let isRecovery = isNegativeKind
+            || HabitSmartPersistence.profile(for: habitID, defaults: defaults).executionMode == .recovery
+            || BadHabitRecoveryPersistence.loadAllProfiles(defaults: defaults)[habitID.uuidString] != nil
+            || BadHabitRecoveryPersistence.loadAllEvents(defaults: defaults)[habitID.uuidString] != nil
+        guard isRecovery else { return false }
+        return BadHabitRecoveryPersistence.privacySettings(defaults: defaults).hideDetailsOnLockScreen
     }
 }

@@ -1,5 +1,9 @@
 import SwiftUI
 import SwiftData
+#if os(iOS)
+import AudioToolbox
+import UIKit
+#endif
 
 /// الشاشة الرئيسية لوحدة تتبع النوم والتعافي في Personal OS.
 ///
@@ -8,8 +12,17 @@ import SwiftData
 /// - التسجيل السريع والتعديل والمقارنة بالجدول المستهدف.
 /// - الرسوم البيانية والتقويم والاتجاهات الوصفية.
 /// - التكامل الاختياري مع Apple Health ومع العادات المرتبطة بالنوم.
+private enum SleepChallengeDifficulty: String, CaseIterable, Identifiable {
+    case easy = "سهل"
+    case medium = "متوسط"
+    case hard = "تحدٍ"
+    var id: String { rawValue }
+}
+
 struct SleepView: View {
     @Environment(\.modelContext) private var context
+    @Environment(AppTheme.self) private var theme
+    @Environment(AppShell.self) private var shell
     @Environment(\.colorScheme) private var colorScheme
 
     @Query(sort: \SleepLog.wakeTime, order: .reverse) private var logs: [SleepLog]
@@ -17,13 +30,24 @@ struct SleepView: View {
     @Query private var habitLinks: [SleepHabitLink]
     @Query(sort: \Habit.createdAt) private var habits: [Habit]
 
+    @AppStorage("sleep.challengeAlarmEnabled") private var challengeAlarmEnabled = false
+    @AppStorage("sleep.challengeDifficulty") private var challengeDifficultyRaw = SleepChallengeDifficulty.medium.rawValue
+    @AppStorage("sleep.challengeWakeMinutes") private var challengeWakeMinutes = 6 * 60 + 30
+
     @State private var showsLogEditor = false
     @State private var editingLog: SleepLog?
     @State private var showsScheduleEditor = false
     @State private var showsHabitLinkSheet = false
+    @State private var showsSleepReport = false
+    @State private var showsChallengeAlarm = false
+    @State private var alarmStatusMessage: String?
     @State private var chartRangeDays = 7
     @State private var healthSyncStatus: String?
     @State private var isSyncingHealth = false
+
+    private var challengeDifficulty: SleepChallengeDifficulty {
+        SleepChallengeDifficulty(rawValue: challengeDifficultyRaw) ?? .medium
+    }
 
     private var isEnglish: Bool { AppLanguage.current() == .english }
 
@@ -69,6 +93,7 @@ struct SleepView: View {
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
                     lastNightHeroCard
                     metricsGrid
+                    challengeAlarmCard
                     SleepChartsView(
                         logs: logSnapshots,
                         schedules: scheduleSnapshots,
@@ -77,10 +102,13 @@ struct SleepView: View {
                     insightsSection
                     linkedHabitsSection
                     healthKitSection
-                    historySection
+                    if !logs.isEmpty {
+                        historySection
+                    }
                 }
                 .appScreenContent(maxWidth: 720)
             }
+            .contentMargins(.top, 52, for: .scrollContent)
             #endif
         }
         .appScreenBackground()
@@ -89,10 +117,18 @@ struct SleepView: View {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 8) {
                     Button {
+                        showsSleepReport = true
+                    } label: {
+                        Label(isEnglish ? "Sleep Report" : "تقرير النوم", systemImage: "chart.bar.doc.horizontal")
+                    }
+                    .help(isEnglish ? "Open Sleep Report" : "فتح تقرير النوم")
+
+                    Button {
                         showsScheduleEditor = true
                     } label: {
                         Label(isEnglish ? "Schedule" : "الجدول", systemImage: "slider.horizontal.3")
                     }
+                    .help(isEnglish ? "Edit Sleep Schedule" : "تعديل جدول النوم")
 
                     Button {
                         editingLog = nil
@@ -100,6 +136,7 @@ struct SleepView: View {
                     } label: {
                         Label(isEnglish ? "Log Sleep" : "تسجيل النوم", systemImage: "plus")
                     }
+                    .help(isEnglish ? "Log Sleep" : "تسجيل النوم")
                     .buttonStyle(.borderedProminent)
                     .tint(AppColors.sleepIndigo)
                 }
@@ -107,6 +144,24 @@ struct SleepView: View {
         }
         .onAppear {
             _ = SleepStoreService.ensureDefaultSchedule(in: context)
+            if shell.pendingSleepChallengeAlarm {
+                shell.pendingSleepChallengeAlarm = false
+                showsChallengeAlarm = true
+            }
+        }
+        .onChange(of: shell.pendingSleepChallengeAlarm) { _, pending in
+            guard pending else { return }
+            shell.pendingSleepChallengeAlarm = false
+            showsChallengeAlarm = true
+        }
+        .onChange(of: challengeAlarmEnabled) { _, _ in
+            syncChallengeAlarmSchedule()
+        }
+        .onChange(of: challengeWakeMinutes) { _, _ in
+            if challengeAlarmEnabled { syncChallengeAlarmSchedule() }
+        }
+        .onChange(of: challengeDifficultyRaw) { _, _ in
+            if challengeAlarmEnabled { syncChallengeAlarmSchedule() }
         }
         .sheet(isPresented: $showsLogEditor) {
             SleepLogEditorView(editingLog: nil)
@@ -124,6 +179,29 @@ struct SleepView: View {
             SleepHabitLinkSheet()
                 .appSheetPresentation()
         }
+        .sheet(isPresented: $showsSleepReport) {
+            SleepReportQuickSheet(logs: logSnapshots, schedules: scheduleSnapshots, summary: summary, insights: insights)
+                .appSheetPresentation()
+        }
+        .sheet(isPresented: $showsChallengeAlarm) {
+            SmartChallengeAlarmSheet(
+                difficulty: challengeDifficulty,
+                targetBedtimeMinutes: summary.targetForLastNight.targetBedtimeMinutes,
+                linkedHabits: linkedHabitsWithRoles.map(\.0),
+                onLogWakeSleep: { bed, wake in
+                    _ = try? ActivityProgressEngine.recordSleepLog(
+                        bedtime: bed,
+                        wakeTime: wake,
+                        qualityRating: nil,
+                        notes: "سُجّل تلقائياً بعد تجاوز منبه التحدي",
+                        source: .manual,
+                        interruptions: [],
+                        in: context
+                    )
+                }
+            )
+            .appSheetPresentation()
+        }
     }
 
     // MARK: - macOS Layout
@@ -138,27 +216,14 @@ struct SleepView: View {
                     ? "Target tonight: \(SleepCalculationService.formattedClock(minutes: summary.targetForTonight.targetBedtimeMinutes)) → \(SleepCalculationService.formattedClock(minutes: summary.targetForTonight.targetWakeTimeMinutes))"
                     : "الهدف الليلة: \(SleepCalculationService.formattedClock(minutes: summary.targetForTonight.targetBedtimeMinutes)) → \(SleepCalculationService.formattedClock(minutes: summary.targetForTonight.targetWakeTimeMinutes))")
                 .font(.caption)
-                .foregroundStyle(AppColors.secondaryText)
+                .foregroundStyle(AppColors.softMintText)
             }
 
             Spacer()
-
-            Button {
-                showsScheduleEditor = true
-            } label: {
-                Label(isEnglish ? "Sleep Schedule" : "جدول النوم", systemImage: "slider.horizontal.3")
-            }
-            .buttonStyle(SecondaryButtonStyle())
-
-            Button {
-                editingLog = nil
-                showsLogEditor = true
-            } label: {
-                Label(isEnglish ? "Log Sleep" : "تسجيل النوم", systemImage: "plus")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(AppColors.sleepIndigo)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .appCard(padding: 0, cornerRadius: 20, glowTint: AppColors.sleepIndigo)
     }
 
     @ViewBuilder
@@ -178,12 +243,15 @@ struct SleepView: View {
                 .frame(maxWidth: .infinity, alignment: .topLeading)
 
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    challengeAlarmCard
                     insightsSection
                     linkedHabitsSection
                     healthKitSection
-                    historySection
+                    if !logs.isEmpty {
+                        historySection
+                    }
                 }
-                .frame(width: 360, alignment: .topLeading)
+                .frame(width: 370, alignment: .topLeading)
             }
         case .medium:
             HStack(alignment: .top, spacing: AppSpacing.lg) {
@@ -199,16 +267,20 @@ struct SleepView: View {
                 .frame(maxWidth: .infinity, alignment: .topLeading)
 
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    challengeAlarmCard
                     insightsSection
                     linkedHabitsSection
-                    historySection
+                    if !logs.isEmpty {
+                        historySection
+                    }
                 }
-                .frame(width: 320, alignment: .topLeading)
+                .frame(width: 330, alignment: .topLeading)
             }
         case .compact:
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 lastNightHeroCard
                 metricsGrid
+                challengeAlarmCard
                 SleepChartsView(
                     logs: logSnapshots,
                     schedules: scheduleSnapshots,
@@ -217,7 +289,9 @@ struct SleepView: View {
                 insightsSection
                 linkedHabitsSection
                 healthKitSection
-                historySection
+                if !logs.isEmpty {
+                    historySection
+                }
             }
         }
     }
@@ -323,31 +397,54 @@ struct SleepView: View {
                     }
                 }
             } else {
-                HStack(spacing: 12) {
-                    Image(systemName: "moon.zzz.fill")
-                        .font(.title2)
-                        .foregroundStyle(AppColors.sleepIndigo)
-                        .frame(width: 44, height: 44)
-                        .background(AppColors.sleepIndigo.opacity(0.12), in: Circle())
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "moon.zzz.fill")
+                            .font(.title2)
+                            .foregroundStyle(AppColors.sleepIndigo)
+                            .frame(width: 44, height: 44)
+                            .background(AppColors.sleepIndigo.opacity(0.16), in: Circle())
+                            .shadow(color: AppColors.sleepIndigo.opacity(0.35), radius: 6)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(isEnglish ? "No sleep logged yet" : "لا توجد سجلات نوم بعد")
-                            .font(.subheadline.weight(.semibold))
-                        Text(isEnglish
-                            ? "Log last night's sleep in seconds or sync with Apple Health on iPhone."
-                            : "سجّل نوم الليلة الماضية خلال ثوانٍ أو استورد من Apple Health على iPhone.")
-                        .font(.caption)
-                        .foregroundStyle(AppColors.secondaryText)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(isEnglish ? "No sleep logged yet" : "لا توجد سجلات نوم بعد")
+                                .font(.subheadline.weight(.bold))
+                            Text(isEnglish
+                                ? "Log last night's sleep in seconds or sync with Apple Health."
+                                : "سجّل نوم الليلة الماضية خلال ثوانٍ أو اضبط جدولك المستهدف.")
+                            .font(.caption)
+                            .foregroundStyle(AppColors.secondaryText)
+                        }
+
+                        Spacer()
                     }
 
-                    Spacer()
+                    HStack(spacing: 8) {
+                        Button {
+                            editingLog = nil
+                            showsLogEditor = true
+                        } label: {
+                            Label(isEnglish ? "Log Sleep" : "تسجيل النوم", systemImage: "plus")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppColors.sleepIndigo, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
 
-                    Button(isEnglish ? "Log" : "تسجيل") {
-                        editingLog = nil
-                        showsLogEditor = true
+                        Button {
+                            showsScheduleEditor = true
+                        } label: {
+                            Label(isEnglish ? "Set Schedule" : "ضبط الجدول", systemImage: "slider.horizontal.3")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AppColors.sleepLavender)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppColors.sleepLavender.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.sleepIndigo)
                 }
             }
         }
@@ -355,13 +452,13 @@ struct SleepView: View {
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(AppColors.cardBackground)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.05) : AppColors.cardBackground)
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [
-                                AppColors.sleepIndigo.opacity(colorScheme == .dark ? 0.18 : 0.10),
-                                AppColors.sleepLavender.opacity(colorScheme == .dark ? 0.06 : 0.03),
+                                AppColors.sleepIndigo.opacity(colorScheme == .dark ? 0.22 : 0.12),
+                                AppColors.sleepLavender.opacity(colorScheme == .dark ? 0.08 : 0.04),
                                 Color.clear
                             ],
                             startPoint: .topTrailing,
@@ -372,8 +469,16 @@ struct SleepView: View {
         )
         .overlay {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(AppColors.sleepIndigo.opacity(0.22), lineWidth: 1)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [AppColors.sleepIndigo.opacity(0.60), AppColors.cardStroke, AppColors.sleepLavender.opacity(0.28)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
         }
+        .shadow(color: AppColors.sleepIndigo.opacity(colorScheme == .dark ? 0.18 : 0.07), radius: 12, y: 4)
     }
 
     private func deltaPill(label: String, delta: Int) -> some View {
@@ -449,15 +554,142 @@ struct SleepView: View {
         .appCard(padding: 12)
     }
 
+    // MARK: - Smart Challenge Alarm Card
+
+    private var challengeAlarmCard: some View {
+        let wakeBinding = Binding<Date>(
+            get: {
+                Calendar.current.date(bySettingHour: challengeWakeMinutes / 60, minute: challengeWakeMinutes % 60, second: 0, of: .now) ?? .now
+            },
+            set: { newDate in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                challengeWakeMinutes = (comps.hour ?? 6) * 60 + (comps.minute ?? 30)
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                SectionHeader(
+                    title: isEnglish ? "Challenge Alarm" : "منبه التحدي / اللغز",
+                    systemImage: "alarm.waves.left.and.right.fill",
+                    tint: AppColors.luminousAmber
+                )
+                Spacer()
+                Toggle("", isOn: $challengeAlarmEnabled.animation(.snappy))
+                    .labelsHidden()
+                    .tint(theme.colorIdentity.accent)
+            }
+
+            Text(isEnglish
+                ? "Requires solving a quick puzzle to dismiss, then logs wake time and surfaces morning habits."
+                : "لا يُغلق بضغطة عابرة — يتطلب حل لغز ذكي حسب الصعوبة، ثم يربط استيقاظك بسجل النوم وعادات الصباح.")
+                .font(.caption)
+                .foregroundStyle(AppColors.secondaryText)
+
+            HStack(spacing: 10) {
+                DatePicker(isEnglish ? "Wake" : "وقت المنبه", selection: wakeBinding, displayedComponents: .hourAndMinute)
+                    .font(.subheadline)
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    ForEach(SleepChallengeDifficulty.allCases) { level in
+                        let isSel = challengeDifficulty == level
+                        Button {
+                            withAnimation(.snappy) { challengeDifficultyRaw = level.rawValue }
+                        } label: {
+                            Text(level.rawValue)
+                                .font(.caption2.weight(isSel ? .bold : .medium))
+                                .foregroundStyle(isSel ? Color.white : AppColors.secondaryText)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                #if os(iOS)
+                                .frame(minHeight: DesignTokens.HitTarget.minimum)
+                                #else
+                                .frame(minHeight: 34)
+                                #endif
+                                .background(isSel ? AppColors.luminousAmber : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("صعوبة التحدي: \(level.rawValue)")
+                        .accessibilityAddTraits(isSel ? .isSelected : [])
+                    }
+                }
+            }
+
+            if let alarmStatusMessage {
+                Text(alarmStatusMessage)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AppColors.luminousAmber)
+            } else if challengeAlarmEnabled {
+                Text(isEnglish
+                    ? "Alarm is scheduled daily via AlarmKit (breaks through Silent & Focus)."
+                    : "المنبه مجدول يومياً عبر النظام وسيعمل حتى في وضع الصامت.")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AppColors.emerald)
+            }
+
+            Button {
+                showsChallengeAlarm = true
+            } label: {
+                Label(isEnglish ? "Launch Wake Challenge" : "تشغيل تحدي الاستيقاظ الآن", systemImage: "play.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        LinearGradient(colors: [AppColors.sleepIndigo, theme.colorIdentity.accent], startPoint: .leading, endPoint: .trailing),
+                        in: Capsule()
+                    )
+                    .shadow(color: AppColors.sleepIndigo.opacity(0.35), radius: 6)
+            }
+            .buttonStyle(.plain)
+        }
+        .appCard(padding: 14, cornerRadius: 22, glowTint: AppColors.luminousAmber)
+    }
+
+    private func syncChallengeAlarmSchedule() {
+        Task {
+            let message = await SleepReminderService.syncChallengeAlarm(
+                enabled: challengeAlarmEnabled,
+                wakeMinutes: challengeWakeMinutes,
+                difficultyTitle: challengeDifficulty.rawValue
+            )
+            alarmStatusMessage = message
+        }
+    }
+
     // MARK: - Descriptive Insights
 
     private var insightsSection: some View {
         VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            SectionHeader(
-                title: isEnglish ? "Sleep Insights" : "تحليلات النوم الوصفية",
-                systemImage: "sparkles",
-                tint: AppColors.sleepIndigo
-            )
+            HStack {
+                SectionHeader(
+                    title: isEnglish ? "Sleep Insights" : "تحليلات النوم الوصفية",
+                    systemImage: "sparkles",
+                    tint: AppColors.sleepIndigo
+                )
+                Spacer()
+                if logs.count < 3 {
+                    Text("\(logs.count)/3 ليالٍ")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(AppColors.sleepLavender)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AppColors.sleepLavender.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if logs.count < 3 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("سجّل \(3 - logs.count) ليالٍ إضافية لتفعيل التحليل العميق لاتجاهات نومك.")
+                        .font(.caption)
+                        .foregroundStyle(AppColors.secondaryText)
+                    ProgressBar(fraction: Double(logs.count) / 3.0, tint: AppColors.sleepIndigo, height: 5)
+                }
+                .appCard(padding: 12)
+            }
 
             VStack(spacing: 0) {
                 ForEach(Array(insights.enumerated()), id: \.element.id) { idx, insight in
@@ -486,6 +718,13 @@ struct SleepView: View {
                 }
             }
             .appGroupedContainer()
+
+            Text(isEnglish
+                ? "Descriptive wellness and recovery metrics only — not medical advice or diagnosis."
+                : "هذه القراءات وصفية لمتابعة الراحة والعافية وليست تشخيصاً طبياً.")
+                .font(.caption2)
+                .foregroundStyle(AppColors.secondaryText)
+                .padding(.top, 2)
         }
     }
 
@@ -718,8 +957,307 @@ struct SleepView: View {
                 editingLog = log
             }
             Button(isEnglish ? "Delete" : "حذف", systemImage: "trash", role: .destructive) {
-                try? SleepStoreService.deleteLog(log, in: context)
+                try? ActivityProgressEngine.deleteSleepLog(log, in: context)
             }
+        }
+    }
+}
+
+// MARK: - Sleep Report Sheet
+
+private struct SleepReportQuickSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let logs: [SleepLogSnapshot]
+    let schedules: [SleepScheduleSnapshot]
+    let summary: SleepAnalyticsSummary
+    let insights: [SleepInsight]
+    @State private var rangeDays = 30
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    AtmosphericGlowCard(glowColor: AppColors.sleepIndigo, glowAlignment: .topLeading) {
+                        HStack(spacing: 16) {
+                            CountdownRing(
+                                progress: Double(summary.overallConsistencyPercent ?? 0) / 100.0,
+                                tint: AppColors.sleepIndigo,
+                                lineWidth: 9,
+                                centerValue: summary.overallConsistencyPercent.map { "\($0)٪" } ?? "—",
+                                centerSubtitle: "انتظام"
+                            )
+                            .frame(width: 82, height: 82)
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("تقرير النوم والتعافي")
+                                    .font(AppTypography.sectionTitle)
+                                Text("المتوسط الأسبوعي: \(summary.weeklyAverageMinutes.map { SleepCalculationService.formattedDuration($0, isEnglish: false) } ?? "—")")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(AppColors.sleepIndigo)
+                                Text("تحقيق الهدف: \(summary.goalAchievementPercent.map { "\($0)٪" } ?? "—")")
+                                    .font(.caption)
+                                    .foregroundStyle(AppColors.secondaryText)
+                            }
+                        }
+                    }
+
+                    SleepChartsView(logs: logs, schedules: schedules, rangeDays: $rangeDays)
+
+                    if !insights.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            SectionHeader(title: "ملخص التحليلات", systemImage: "sparkles", tint: AppColors.sleepIndigo)
+                            ForEach(insights) { item in
+                                Text("• \(item.title): \(item.detail)")
+                                    .font(.caption)
+                                    .foregroundStyle(AppColors.secondaryText)
+                            }
+                            Text("ملاحظة: هذه المؤشرات وصفية لمتابعة الراحة والتعافي وليست تشخيصاً طبياً.")
+                                .font(.caption2)
+                                .foregroundStyle(AppColors.secondaryText)
+                                .padding(.top, 4)
+                        }
+                        .appCard()
+                    }
+                }
+                .appScreenContent(maxWidth: 720)
+            }
+            .appScreenBackground()
+            .navigationTitle("تقرير النوم")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("تم") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Smart Challenge Alarm Sheet
+
+private struct SmartChallengeAlarmSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppTheme.self) private var theme
+
+    let difficulty: SleepChallengeDifficulty
+    let targetBedtimeMinutes: Int
+    let linkedHabits: [Habit]
+    let onLogWakeSleep: (Date, Date) -> Void
+
+    @State private var answerText = ""
+    @State private var isSolved = false
+    @State private var showFallback = false
+    @State private var fallbackText = ""
+    @State private var errorHint: String?
+    @State private var loggedWakeSleep = false
+    @State private var challenge = ChallengePuzzle.generate(for: .medium)
+
+    private struct ChallengePuzzle {
+        let prompt: String
+        let expectedAnswer: String
+
+        static func generate(for difficulty: SleepChallengeDifficulty) -> ChallengePuzzle {
+            switch difficulty {
+            case .easy:
+                let a = Int.random(in: 11...25)
+                let b = Int.random(in: 4...15)
+                return ChallengePuzzle(prompt: "\(a) + \(b) = ؟", expectedAnswer: "\(a + b)")
+            case .medium:
+                let a = Int.random(in: 4...9)
+                let b = Int.random(in: 3...8)
+                let c = Int.random(in: 5...12)
+                return ChallengePuzzle(prompt: "(\(a) × \(b)) + \(c) = ؟", expectedAnswer: "\(a * b + c)")
+            case .hard:
+                let a = Int.random(in: 7...14)
+                let b = Int.random(in: 4...9)
+                let c = Int.random(in: 6...18)
+                return ChallengePuzzle(prompt: "(\(a) × \(b)) − \(c) = ؟", expectedAnswer: "\(a * b - c)")
+            }
+        }
+    }
+
+    private var morningRoutines: [Routine] {
+        GoalRoutinePersistence.load().routines.filter { !$0.isTemplate && $0.kind == .morning }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: AppSpacing.lg) {
+                    if !isSolved {
+                        VStack(spacing: 12) {
+                            Image(systemName: "alarm.waves.left.and.right.fill")
+                                .font(.system(size: 44))
+                                .foregroundStyle(AppColors.luminousAmber)
+                                .shadow(color: AppColors.luminousAmber.opacity(0.5), radius: 10)
+
+                            Text("منبه التحدي · \(difficulty.rawValue)")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(AppColors.luminousAmber)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(AppColors.luminousAmber.opacity(0.15), in: Capsule())
+
+                            Text(challenge.prompt)
+                                .font(.system(size: 36, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Color.primary)
+                                .padding(.vertical, 8)
+
+                            TextField("أدخل الإجابة…", text: $answerText)
+                                .font(.title2.weight(.bold).monospacedDigit())
+                                .multilineTextAlignment(.center)
+                                #if os(iOS)
+                                .keyboardType(.numberPad)
+                                #endif
+                                .padding(14)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                            if let errorHint {
+                                Text(errorHint)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AppColors.luminousAmber)
+                            }
+
+                            Button {
+                                verifyChallenge()
+                            } label: {
+                                Text("تحقق وإيقاف المنبه")
+                                    .font(.headline.weight(.bold))
+                                    .foregroundStyle(Color.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .background(theme.colorIdentity.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                withAnimation(.snappy) { showFallback.toggle() }
+                            } label: {
+                                Text("خيار آمن للطوارئ")
+                                    .font(.caption)
+                                    .foregroundStyle(AppColors.secondaryText)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 4)
+
+                            if showFallback {
+                                VStack(spacing: 8) {
+                                    Text("اكتب «أنا مستيقظ» لإيقاف المنبه بأمان:")
+                                        .font(.caption)
+                                        .foregroundStyle(AppColors.secondaryText)
+                                    TextField("أنا مستيقظ", text: $fallbackText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .multilineTextAlignment(.center)
+                                    Button("تأكيد الاستيقاظ") {
+                                        if fallbackText.trimmingCharacters(in: .whitespacesAndNewlines) == "أنا مستيقظ" {
+                                            withAnimation(.spring) { isSolved = true }
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(AppColors.emerald)
+                                }
+                                .appCard(padding: 12)
+                            }
+                        }
+                        .appCard(padding: 20, cornerRadius: 24, glowTint: AppColors.luminousAmber)
+                    } else {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "sunrise.fill")
+                                    .font(.title)
+                                    .foregroundStyle(AppColors.emerald)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("صباح الخير! تم إيقاف المنبه")
+                                        .font(.headline.weight(.bold))
+                                    Text("وقت الاستيقاظ: \(Date.now.formatted(.dateTime.hour().minute().locale(AppLocale.arabic)))")
+                                        .font(.caption)
+                                        .foregroundStyle(AppColors.secondaryText)
+                                }
+                            }
+
+                            if !loggedWakeSleep {
+                                Button {
+                                    let cal = Calendar.gregorian()
+                                    let today = DayKey.today(calendar: cal)
+                                    let yesterday = today.adding(days: -1)
+                                    let bed = SleepCalculationService.wallClockDate(on: yesterday, minutes: targetBedtimeMinutes, calendar: cal)
+                                    onLogWakeSleep(bed, .now)
+                                    loggedWakeSleep = true
+                                } label: {
+                                    Label("تسجيل نوم الليلة تلقائياً حتى الآن", systemImage: "moon.stars.fill")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(Color.white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(AppColors.sleepIndigo, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Label("تم تسجيل نوم الليلة في سجلك ✓", systemImage: "checkmark.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(AppColors.emerald)
+                            }
+
+                            if !linkedHabits.isEmpty {
+                                SectionHeader(title: "عادات الصباح المرتبطة", systemImage: "repeat", tint: theme.colorIdentity.accent)
+                                ForEach(linkedHabits) { habit in
+                                    HStack {
+                                        HabitCheckControl(habit: habit, done: habit.isCompleted())
+                                        Text(habit.name)
+                                            .font(.subheadline.weight(.medium))
+                                        Spacer()
+                                    }
+                                }
+                            }
+
+                            if !morningRoutines.isEmpty {
+                                SectionHeader(title: "روتين الصباح", systemImage: "sunrise.fill", tint: AppColors.luminousAmber)
+                                ForEach(morningRoutines) { routine in
+                                    Label("\(routine.title) (\(routine.steps.count) خطوات)", systemImage: routine.kind.systemImage)
+                                        .font(.subheadline)
+                                        .foregroundStyle(Color.primary)
+                                }
+                            }
+
+                            Button("تم") { dismiss() }
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(Color.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(AppColors.emerald, in: Capsule())
+                                .buttonStyle(.plain)
+                        }
+                        .appCard(padding: 18, cornerRadius: 24, glowTint: AppColors.emerald)
+                    }
+                }
+                .appScreenContent(maxWidth: 560)
+            }
+            .appScreenBackground()
+            .interactiveDismissDisabled(!isSolved)
+            .onAppear { challenge = ChallengePuzzle.generate(for: difficulty) }
+            .task(id: isSolved) {
+                #if os(iOS)
+                guard !isSolved else { return }
+                while !Task.isCancelled && !isSolved {
+                    AudioServicesPlaySystemSound(1005)
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    try? await Task.sleep(for: .seconds(2.5))
+                }
+                #endif
+            }
+        }
+    }
+
+    private func verifyChallenge() {
+        let normalized = FinanceQuickEntryParser.convertArabicIndicDigits(answerText).trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized == challenge.expectedAnswer {
+            errorHint = nil
+            withAnimation(.spring) { isSolved = true }
+        } else {
+            errorHint = "إجابة غير صحيحة — حاول مرة أخرى"
+            answerText = ""
         }
     }
 }

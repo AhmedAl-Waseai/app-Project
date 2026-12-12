@@ -7,6 +7,7 @@ nonisolated struct ParsedQuickTransaction: Equatable, Sendable {
     var amount: Double?
     var cleanTitle: String
     var suggestedWorkType: String
+    var suggestedAccountCue: String? = nil
     var categorySuggestion: CategorySuggestion
     var date: Date
 
@@ -73,12 +74,15 @@ nonisolated enum FinanceQuickEntryParser {
             )
         }
 
+        let accountCue = detectAccountCue(from: normClean)
+
         return ParsedQuickTransaction(
             rawText: trimmed,
             type: detectedType ?? (extractedAmount != nil && !displayTitle.isEmpty ? .expense : nil),
             amount: extractedAmount,
             cleanTitle: displayTitle,
             suggestedWorkType: workType,
+            suggestedAccountCue: accountCue,
             categorySuggestion: suggestion,
             date: now
         )
@@ -160,6 +164,22 @@ nonisolated enum FinanceQuickEntryParser {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
         return stripped.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static let normalizedAccountCues: [(cue: String, kindKey: String)] = [
+        ("محفظتي", "wallet"), ("محفظه", "wallet"), ("wallet", "wallet"),
+        ("نقدي", "cash"), ("كاش", "cash"), ("cash", "cash"),
+        ("بنك", "bank"), ("البنكي", "bank"), ("مصرف", "bank"), ("bank", "bank"),
+        ("ادخار", "savings"), ("توفير", "savings"), ("savings", "savings")
+    ].map { (FinanceCategorizationEngine.normalizeText($0.0), $0.1) }
+
+    private static func detectAccountCue(from normalized: String) -> String? {
+        for item in normalizedAccountCues {
+            if normalized.contains(item.cue) {
+                return item.kindKey
+            }
+        }
+        return nil
     }
 
     private static func detectType(from normalized: String) -> FinanceTransactionType? {

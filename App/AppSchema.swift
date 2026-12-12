@@ -21,6 +21,10 @@ enum AppSchema {
         FinanceDayStatus.self,
         FinanceCategorizationRule.self,
         FinanceBudget.self,
-        FinanceObligation.self
+        FinanceObligation.self,
+        FinanceRecurringRule.self,
+        FinanceDebt.self,
+        FinanceDebtPayment.self,
+        FinanceSavingsGoal.self
     ]
 }

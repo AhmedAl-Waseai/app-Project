@@ -148,20 +148,20 @@ struct TodayHeroCard: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            ZStack {
-                AppColors.cardBackground
-                AppGradient.oasisBackdrop
+            if theme.visualTheme == .classic {
+                ZStack {
+                    AppColors.cardBackground
+                    AppGradient.oasisBackdrop
+                }
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.hero, style: .continuous))
             }
-            .clipShape(RoundedRectangle(cornerRadius: AppRadius.hero, style: .continuous))
         }
-        .overlay {
-            RoundedRectangle(cornerRadius: AppRadius.hero, style: .continuous)
-                .strokeBorder(AppColors.accent.opacity(0.18), lineWidth: 1)
-        }
-        .shadow(color: AppColors.accent.opacity(0.06), radius: 12, x: 0, y: 4)
+        .modifier(HeroThemeModifier())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(greeting). إنجاز اليوم \(done) من \(total). \(statusLine)")
     }
+
+    @Environment(AppTheme.self) private var theme
 
     private var greeting: String {
         let hour = Calendar.current.component(.hour, from: date)
@@ -207,9 +207,25 @@ struct TodayHeroCard: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 0.75)
+        .appControlSurface(shape: Capsule(), tint: tint)
+    }
+}
+
+private struct HeroThemeModifier: ViewModifier {
+    @Environment(AppTheme.self) private var theme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if theme.visualTheme == .classic {
+            content
+                .overlay {
+                    RoundedRectangle(cornerRadius: AppRadius.hero, style: .continuous)
+                        .strokeBorder(AppColors.accent.opacity(0.18), lineWidth: 1)
+                }
+                .shadow(color: AppColors.accent.opacity(0.06), radius: 12, x: 0, y: 4)
+        } else {
+            content
+                .appCard(padding: 0, cornerRadius: 30)
         }
     }
 }

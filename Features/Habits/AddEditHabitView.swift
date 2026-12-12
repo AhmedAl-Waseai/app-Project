@@ -1,9 +1,12 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
 struct AddEditHabitView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppTheme.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
     private let habit: Habit?
 
@@ -35,6 +38,28 @@ struct AddEditHabitView: View {
     @State private var isSaving = false
     @State private var suggestedIcons: [HabitIconOption]
     @State private var iconSuggestionTask: Task<Void, Never>?
+    @State private var smartHabitDetection: SmartHabitDetection? = nil
+
+    // Smart Execution & Book/Media/Recovery Config
+    @State private var executionMode: HabitExecutionMode = .simple
+    @State private var selectedAdhkarPeriod: AdhkarPeriod? = nil
+    @State private var useOptionalFocusTimer = false
+    @State private var focusTargetMinutes = 20
+    @State private var bookTitle = ""
+    @State private var bookTotalPagesText = ""
+    @State private var bookStartPage = 1
+    @State private var bookCurrentPage = 1
+    @State private var initialBookCurrentPage = 1
+    @State private var bookPDFFileName: String? = nil
+    @State private var pendingPDFURL: URL? = nil
+    @State private var showsPDFImporter = false
+    @State private var pdfImportError: String? = nil
+    @State private var mediaUnitLabel = "فيديو"
+    @State private var mediaTotalItemsText = ""
+    @State private var recoveryIdentity = "أنا شخص حرّ ومسيطر على اختياراته"
+    @State private var recoveryCostText = "تستنزف وقتي وصفاء ذهني"
+    @State private var recoveryAlternativeText = "الوضوء وصلاة ركعتين"
+
     @FocusState private var nameFocused: Bool
     @AppStorage(DailyPriorityStore.storageKey) private var priorityData: Data = Data()
     private let titleIsPrefilled: Bool
@@ -117,9 +142,15 @@ struct AddEditHabitView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("تعديل الاسم")
                     } else {
-                        TextField("مثال: قراءة 20 دقيقة", text: $name)
-                            .focused($nameFocused)
-                            .submitLabel(.done)
+                        SmartCaptureField(
+                            placeholder: "مثال: بعد الفجر قراءة 20 دقيقة أو بدون سكر",
+                            text: $name,
+                            focus: $nameFocused,
+                            systemImage: "repeat",
+                            onSubmit: { if canSave { save() } },
+                            onAnalyze: applySmartHabitAnalysis
+                        )
+                        UnderstandingChips(chips: habitUnderstandingChips)
                     }
                 } header: {
                     Text("الاسم")
@@ -159,7 +190,7 @@ struct AddEditHabitView: View {
                     Text("المجموعة تساعدك على ترتيب عاداتك في القوائم والتقارير.")
                 }
 
-                kindSection
+                smartExecutionSection
                 atomicSection
                 iconSection
                 colorSection
@@ -167,6 +198,16 @@ struct AddEditHabitView: View {
                 reminderSection
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .appScreenBackground()
+            .tint(theme.colorIdentity.accent)
+            .keyboardSaveBar(
+                title: habit == nil ? "حفظ العادة" : "تحديث",
+                tint: selectedColor,
+                canSave: canSave,
+                isSaving: isSaving,
+                action: save
+            )
             .appIslandSheetHeader(habit == nil ? "عادة جديدة" : "تعديل العادة", canSave: canSave, onCancel: { dismiss() }, onSave: save)
             #if os(macOS)
             .toolbar {
@@ -207,6 +248,38 @@ struct AddEditHabitView: View {
                 iconSuggestionTask?.cancel()
             }
             .onAppear(perform: loadConfigIfNeeded)
+            .fileImporter(
+                isPresented: $showsPDFImporter,
+                allowedContentTypes: [.pdf]
+            ) { result in
+                switch result {
+                case .success(let url):
+                    if let habit {
+                        do {
+                            bookPDFFileName = try PDFBookStorage.importPDF(from: url, for: habit.id)
+                            pendingPDFURL = nil
+                        } catch {
+                            pdfImportError = error.localizedDescription
+                        }
+                    } else {
+                        pendingPDFURL = url
+                        bookPDFFileName = url.lastPathComponent
+                    }
+                case .failure(let error):
+                    pdfImportError = error.localizedDescription
+                }
+            }
+            .alert(
+                "تعذّر استيراد ملف PDF",
+                isPresented: Binding(
+                    get: { pdfImportError != nil },
+                    set: { if !$0 { pdfImportError = nil } }
+                )
+            ) {
+                Button("حسناً", role: .cancel) {}
+            } message: {
+                Text(pdfImportError ?? "")
+            }
         }
         .alert("التنبيهات غير مفعّلة", isPresented: $showsNotificationAlert) {
             Button("حسناً", role: .cancel) {}
@@ -220,87 +293,275 @@ struct AddEditHabitView: View {
 
     // MARK: - Preview
 
+    private var habitKindPreviewBadge: String {
+        switch habitKind {
+        case .done: return "نعم / لا"
+        case .counted:
+            let u = unit.trimmingCharacters(in: .whitespacesAndNewlines)
+            return u.isEmpty ? "بعدد: \(targetCount)" : "بعدد: \(targetCount) \(u)"
+        case .duration:
+            return "بمدة: \(targetCount) دقيقة"
+        case .negative:
+            return "تجنب عادة"
+        }
+    }
+
     private var previewSection: some View {
         Section {
-            HStack(spacing: AppSpacing.md) {
-                ZStack {
-                    Circle()
-                        .fill(selectedColor.opacity(0.14))
-                    Circle()
-                        .strokeBorder(selectedColor.opacity(0.22), lineWidth: 1)
-                    Image(systemName: icon)
-                        .font(.title2)
-                        .foregroundStyle(selectedColor)
-                }
-                .frame(width: 56, height: 56)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: AppSpacing.md) {
+                    ZStack {
+                        Circle()
+                            .fill(selectedColor.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                        Circle()
+                            .strokeBorder(
+                                AngularGradient(
+                                    colors: [selectedColor, theme.colorIdentity.accent, selectedColor.opacity(0.5)],
+                                    center: .center
+                                ),
+                                lineWidth: 2
+                            )
+                        Image(systemName: icon)
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(selectedColor)
+                    }
+                    .frame(width: 56, height: 56)
+                    .shadow(color: selectedColor.opacity(0.45), radius: 8)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(previewName)
-                        .font(AppTypography.rowTitle)
-                        .lineLimit(1)
-                    Text(HabitIcons.title(for: icon))
-                        .font(.caption)
-                        .foregroundStyle(selectedColor)
-                    Text(scheduleSummary)
-                        .font(.subheadline)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(previewName)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            Text(habitKindPreviewBadge)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(selectedColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(selectedColor.opacity(0.16), in: Capsule())
+
+                            Text(scheduleSummary)
+                                .font(.caption)
+                                .foregroundStyle(AppColors.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
                 }
 
-                Spacer(minLength: 0)
+                let cleanIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanCue = cue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanMin = minimumVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanIdentity.isEmpty || !cleanCue.isEmpty || !cleanMin.isEmpty {
+                    Divider().opacity(0.4)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !cleanIdentity.isEmpty {
+                            Label(cleanIdentity, systemImage: "person.fill.checkmark")
+                                .font(.caption2)
+                                .foregroundStyle(theme.colorIdentity.softTintText)
+                        }
+                        if !cleanCue.isEmpty {
+                            Label(cleanCue, systemImage: "clock.arrow.circlepath")
+                                .font(.caption2)
+                                .foregroundStyle(AppColors.luminousAmber)
+                        }
+                        if !cleanMin.isEmpty {
+                            Label("النسخة الصغيرة: \(cleanMin)", systemImage: "bolt.fill")
+                                .font(.caption2)
+                                .foregroundStyle(AppColors.emerald)
+                        }
+                    }
+                }
             }
             .padding(.vertical, AppSpacing.xs)
+            .listRowBackground(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.06) : AppColors.cardBackground)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(selectedColor.opacity(0.40), lineWidth: 1)
+                    }
+            )
             .accessibilityElement(children: .combine)
         }
     }
 
-    // MARK: - Kind
+    // MARK: - Unified Execution Mode & Smart Tracking
 
-    private var kindSection: some View {
+    private var smartExecutionSection: some View {
         Section {
-            Picker("النوع", selection: $habitKind) {
-                ForEach(HabitKind.allCases) { kind in
-                    Text(kind.title).tag(kind)
+            Picker("طريقة الإنجاز والمتابعة", selection: $executionMode) {
+                ForEach(HabitExecutionMode.allCases) { mode in
+                    Label(mode.title, systemImage: mode.systemImage).tag(mode)
                 }
             }
-            .pickerStyle(.segmented)
-            .onChange(of: habitKind) { _, newKind in
-                if newKind == .duration {
-                    if targetCount < 5 || targetCount == 8 { targetCount = 20 }
-                    if unit.trimmingCharacters(in: .whitespaces).isEmpty { unit = "دقيقة" }
-                } else if newKind == .counted && unit == "دقيقة" {
-                    unit = ""
+            .onChange(of: executionMode) { _, mode in
+                withAnimation(.snappy) {
+                    switch mode {
+                    case .simple:
+                        habitKind = .done
+                    case .duration:
+                        habitKind = .duration
+                        if targetCount < 5 || targetCount == 8 { targetCount = 20 }
+                        if unit.trimmingCharacters(in: .whitespaces).isEmpty { unit = "دقيقة" }
+                    case .repetition:
+                        habitKind = .counted
+                        if unit.trimmingCharacters(in: .whitespaces).isEmpty || unit == "دقيقة" { unit = "مرة" }
+                    case .bookPages:
+                        habitKind = .counted
+                        unit = "صفحة"
+                        if targetCount == 8 { targetCount = 10 }
+                    case .media:
+                        habitKind = .counted
+                        unit = mediaUnitLabel.isEmpty ? "فيديو" : mediaUnitLabel
+                        if targetCount == 8 { targetCount = 1 }
+                        if habit == nil { useOptionalFocusTimer = true }
+                    case .adhkar:
+                        habitKind = .done
+                        if selectedAdhkarPeriod == nil {
+                            selectedAdhkarPeriod = AdhkarPeriod.matchingHabitName(name)
+                        }
+                    case .recovery:
+                        habitKind = .negative
+                    }
                 }
             }
 
-            if habitKind == .counted || habitKind == .duration {
-                Stepper(value: $targetCount, in: 1...1000, step: habitKind == .duration ? 5 : 1) {
+            if executionMode == .duration || executionMode == .repetition || executionMode == .bookPages || executionMode == .media {
+                Stepper(value: $targetCount, in: 1...1000, step: executionMode == .duration ? 5 : 1) {
                     HStack {
-                        Text(habitKind == .duration ? "المدة اليومية (دقائق)" : "الهدف اليومي")
+                        Text(executionMode == .duration ? "المدة اليومية (دقائق)" : "الهدف اليومي")
                         Spacer()
                         Text("\(targetCount)")
                             .monospacedDigit()
                             .foregroundStyle(AppColors.secondaryText)
                     }
                 }
+            }
 
+            if executionMode == .duration || executionMode == .repetition {
                 TextField(
-                    habitKind == .duration ? "الوحدة (دقيقة)" : "الوحدة (كوب، صفحة، مرة…)",
+                    executionMode == .duration ? "الوحدة (دقيقة)" : "الوحدة (كوب، مرة، صفحة…)",
                     text: $unit
                 )
             }
+
+            if executionMode == .adhkar {
+                Picker("ورد الأذكار المرتبط", selection: $selectedAdhkarPeriod) {
+                    Text("تلقائي حسب اسم العادة").tag(AdhkarPeriod?.none)
+                    ForEach(AdhkarPeriod.allCases) { p in
+                        Label(p.title, systemImage: p.systemImage).tag(AdhkarPeriod?.some(p))
+                    }
+                }
+            } else if executionMode == .bookPages {
+                TextField("اسم الكتاب أو المصحف", text: $bookTitle)
+                TextField("إجمالي عدد الصفحات (اختياري)", text: $bookTotalPagesText)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+
+                Stepper(value: $bookStartPage, in: 1...10000) {
+                    HStack {
+                        Text("صفحة البداية")
+                        Spacer()
+                        Text("\(bookStartPage)")
+                            .monospacedDigit()
+                            .foregroundStyle(AppColors.secondaryText)
+                    }
+                }
+                .onChange(of: bookStartPage) { _, newStart in
+                    if bookCurrentPage < newStart { bookCurrentPage = newStart }
+                }
+
+                Stepper(value: $bookCurrentPage, in: 1...10000) {
+                    HStack {
+                        Text("الصفحة الحالية (وين وصلت)")
+                        Spacer()
+                        Text("\(bookCurrentPage)")
+                            .monospacedDigit()
+                            .foregroundStyle(AppColors.secondaryText)
+                    }
+                }
+
+                Toggle("توقيت تركيز اختياري أثناء القراءة", isOn: $useOptionalFocusTimer)
+                if useOptionalFocusTimer {
+                    Stepper("مدة المؤقت: \(focusTargetMinutes) دقيقة", value: $focusTargetMinutes, in: 5...180, step: 5)
+                }
+
+                HStack {
+                    Button {
+                        showsPDFImporter = true
+                    } label: {
+                        Label(
+                            bookPDFFileName == nil ? "إرفاق ملف PDF للكتاب (للقراءة داخل التطبيق)" : "تغيير ملف PDF",
+                            systemImage: "doc.fill.badge.plus"
+                        )
+                    }
+                    Spacer()
+                    if let fileName = bookPDFFileName {
+                        Text(pendingPDFURL != nil ? fileName : "مرفق ✓")
+                            .font(.caption)
+                            .foregroundStyle(AppColors.emerald)
+                            .lineLimit(1)
+                    }
+                }
+
+                if bookPDFFileName != nil {
+                    Button("إزالة ملف PDF", role: .destructive) {
+                        if habit != nil {
+                            PDFBookStorage.removePDF(fileName: bookPDFFileName)
+                        }
+                        bookPDFFileName = nil
+                        pendingPDFURL = nil
+                    }
+                    .font(.caption)
+                }
+            } else if executionMode == .media {
+                TextField("وحدة المتابعة (فيديو، درس، حلقة)", text: $mediaUnitLabel)
+                    .onChange(of: mediaUnitLabel) { _, newVal in
+                        if !newVal.trimmingCharacters(in: .whitespaces).isEmpty {
+                            unit = newVal
+                        }
+                    }
+                TextField("إجمالي عدد الفيديوهات / الدروس (اختياري)", text: $mediaTotalItemsText)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                Toggle("توقيت تركيز اختياري عند الإنجاز", isOn: $useOptionalFocusTimer)
+                if useOptionalFocusTimer {
+                    Stepper("مدة المؤقت: \(focusTargetMinutes) دقيقة", value: $focusTargetMinutes, in: 5...180, step: 5)
+                }
+            } else if executionMode == .recovery || habitKind == .negative {
+                TextField("الهوية الجديدة (مثال: أنا شخص حرّ ومتوازن)", text: $recoveryIdentity)
+                TextField("تذكرة التكلفة (لماذا أتركها؟)", text: $recoveryCostText)
+                TextField("بديل صحي فوري (عند الرغبة)", text: $recoveryAlternativeText)
+            } else if executionMode != .duration {
+                Toggle("توقيت تركيز اختياري", isOn: $useOptionalFocusTimer)
+                if useOptionalFocusTimer {
+                    Stepper("مدة المؤقت: \(focusTargetMinutes) دقيقة", value: $focusTargetMinutes, in: 5...180, step: 5)
+                }
+            }
         } header: {
-            Text("نوع العادة")
+            Text("طريقة الإنجاز والمتابعة")
         } footer: {
-            switch habitKind {
-            case .done:
-                Text("عادة بسيطة: تسجّلها منجزة أو لا.")
-            case .counted:
-                Text("تُحسب العادة منجزة عندما يبلغ العدد هدفك اليومي. اضغط على الحلقة لزيادة واحد.")
+            switch executionMode {
+            case .bookPages:
+                Text("يمكنك تحديد الصفحة التي وصلت إليها وإرفاق ملف PDF لقراءته داخل التطبيق مباشرة مع حفظ آخر صفحة والوقت المنقضي.")
+            case .media:
+                Text("مناسب للكورسات والدروس: يتابع عدد الفيديوهات مع مؤقت تركيز اختياري دون استبدال العداد بالدقائق.")
+            case .adhkar:
+                Text("عند الضغط على إنجاز العادة سيُفتح ورد الأذكار المرتبط باسم العادة أو الفئة المختارة مباشرة.")
+            case .recovery:
+                Text("يُفعّل وضع الطوارئ (SOS) ومؤقت تهدئة الرغبة وتفهم المحفزات الشعورية دون جلد الذات.")
             case .duration:
-                Text("تتبع بالمدة الزمنية (بالدقائق). يمكن إكمالها عبر مؤقت التركيز أو التسجيل المباشر.")
-            case .negative:
-                Text("عادة سلبية للتجنب (مثل ترك السكر أو التدخين): سجّل إنجاز اليوم عندما تمرّ بيوم نظيف.")
+                Text("تُنجز العادة بتسجيل المدة الزمنية أو إكمال مؤقت التركيز.")
+            case .repetition:
+                Text("تُنجز العادة بالعدّ التدريجي حتى بلوغ الهدف اليومي.")
+            case .simple:
+                Text("عادة بسيطة: تسجّلها منجزة بضغطة واحدة.")
             }
         }
     }
@@ -326,6 +587,29 @@ struct AddEditHabitView: View {
         }
         isArchived = HabitManagementPersistence.isArchived(habit.id)
         extraReminders = HabitReminderPersistence.extraReminders(for: habit.id)
+
+        let smart = HabitSmartPersistence.profile(for: habit.id)
+        executionMode = smart.executionMode
+        selectedAdhkarPeriod = smart.adhkarPeriod
+        useOptionalFocusTimer = smart.useOptionalFocusTimer
+        focusTargetMinutes = max(smart.focusTargetMinutes, 5)
+        bookTitle = smart.bookConfig.bookTitle
+        if let total = smart.bookConfig.totalPages {
+            bookTotalPagesText = String(total)
+        }
+        bookStartPage = max(smart.bookConfig.startPage, 1)
+        bookCurrentPage = max(smart.bookConfig.currentPage, 1)
+        initialBookCurrentPage = bookCurrentPage
+        bookPDFFileName = smart.bookConfig.pdfFileName
+        mediaUnitLabel = smart.mediaConfig.unitLabel
+        if let mediaTotal = smart.mediaConfig.totalItems {
+            mediaTotalItemsText = String(mediaTotal)
+        }
+
+        let recovery = BadHabitRecoveryPersistence.profile(for: habit.id)
+        recoveryIdentity = recovery.newIdentity
+        recoveryCostText = recovery.costReasons.first ?? ""
+        recoveryAlternativeText = recovery.healthyAlternatives.first ?? ""
     }
 
     // MARK: - Atomic habits
@@ -497,7 +781,7 @@ struct AddEditHabitView: View {
     // MARK: - Colors
 
     private var colorSection: some View {
-        Section("اللون") {
+        Section {
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 44), spacing: AppSpacing.sm)],
                 spacing: AppSpacing.sm
@@ -507,6 +791,25 @@ struct AddEditHabitView: View {
                 }
             }
             .padding(.vertical, AppSpacing.xs)
+
+            if (iconManuallyChosen || colorManuallyChosen) && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    withAnimation(.snappy) {
+                        iconManuallyChosen = false
+                        colorManuallyChosen = false
+                        if let match = HabitIcons.bestMatch(for: name) {
+                            icon = match.symbol
+                            colorName = match.colorName
+                        }
+                    }
+                } label: {
+                    Label("إعادة الاقتراح التلقائي", systemImage: "wand.and.stars")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.colorIdentity.softTintText)
+                }
+            }
+        } header: {
+            Text("اللون")
         }
     }
 
@@ -693,6 +996,65 @@ struct AddEditHabitView: View {
 
     // MARK: - Save
 
+    private var habitUnderstandingChips: [UnderstandingChip] {
+        var chips: [UnderstandingChip] = []
+        if habitKind != .done {
+            chips.append(UnderstandingChip(
+                id: "habit-kind",
+                title: habitKindPreviewBadge,
+                systemImage: "repeat",
+                tint: selectedColor,
+                action: { withAnimation(.snappy) { habitKind = .done } }
+            ))
+        }
+        let cleanCue = cue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanCue.isEmpty {
+            chips.append(UnderstandingChip(
+                id: "habit-cue",
+                title: cleanCue,
+                systemImage: "link",
+                tint: AppColors.luminousAmber,
+                action: { withAnimation(.snappy) { cue = "" } }
+            ))
+        }
+        if weekdays.count < 7 {
+            chips.append(UnderstandingChip(
+                id: "habit-days",
+                title: scheduleSummary,
+                systemImage: "calendar",
+                tint: AppColors.brightTeal,
+                action: { withAnimation(.snappy) { weekdays = Set(1...7) } }
+            ))
+        }
+        return chips
+    }
+
+    private func applySmartHabitAnalysis(_ raw: String) {
+        guard habit == nil else { return }
+        guard let detection = SmartHabitParser.parse(raw) else {
+            smartHabitDetection = nil
+            return
+        }
+        smartHabitDetection = detection
+        withAnimation(.snappy) {
+            if let kindRaw = detection.kindRaw, let kind = HabitKind(rawValue: kindRaw) {
+                habitKind = kind
+            }
+            if let target = detection.target {
+                targetCount = max(1, target)
+            }
+            if !detection.unit.isEmpty {
+                unit = detection.unit
+            }
+            if let detectedCue = detection.cue {
+                cue = detectedCue
+            }
+            if let days = detection.weekdays, !days.isEmpty {
+                weekdays = Set(days)
+            }
+        }
+    }
+
     private func save() {
         guard !isSaving else { return }
         iconSuggestionTask?.cancel()
@@ -747,6 +1109,55 @@ struct AddEditHabitView: View {
         }
         HabitReminderPersistence.setExtraReminders(reminderEnabled ? extraReminders : [], for: saved.id)
 
+        // حفظ الملف الذكي للعادة (الكتاب، الوسائط، المؤقت، وملف PDF)
+        var finalPDFName = bookPDFFileName
+        if let pendingURL = pendingPDFURL {
+            if let imported = try? PDFBookStorage.importPDF(from: pendingURL, for: saved.id) {
+                finalPDFName = imported
+            }
+        }
+
+        var smart = HabitSmartPersistence.profile(for: saved.id)
+        smart.executionMode = executionMode
+        smart.adhkarPeriod = (executionMode == .adhkar) ? (selectedAdhkarPeriod ?? AdhkarPeriod.matchingHabitName(trimmed)) : nil
+        smart.useOptionalFocusTimer = useOptionalFocusTimer
+        smart.focusTargetMinutes = max(focusTargetMinutes, 5)
+        smart.bookConfig.bookTitle = bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        smart.bookConfig.totalPages = Int(bookTotalPagesText.trimmingCharacters(in: .whitespacesAndNewlines))
+        smart.bookConfig.startPage = max(bookStartPage, 1)
+        let clampedCurrentPage = max(bookCurrentPage, smart.bookConfig.startPage)
+        smart.bookConfig.currentPage = clampedCurrentPage
+        if habit == nil || clampedCurrentPage != initialBookCurrentPage || smart.bookConfig.lastPDFPageIndex < clampedCurrentPage - 1 {
+            smart.bookConfig.lastPDFPageIndex = max(clampedCurrentPage - 1, 0)
+        }
+        smart.bookConfig.useFocusTimer = useOptionalFocusTimer
+        smart.bookConfig.focusMinutes = max(focusTargetMinutes, 5)
+        smart.bookConfig.pdfFileName = finalPDFName
+        smart.mediaConfig.unitLabel = mediaUnitLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "فيديو" : mediaUnitLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        smart.mediaConfig.totalItems = Int(mediaTotalItemsText.trimmingCharacters(in: .whitespacesAndNewlines))
+        smart.mediaConfig.useFocusTimer = useOptionalFocusTimer
+        smart.mediaConfig.focusMinutes = max(focusTargetMinutes, 5)
+        HabitSmartPersistence.setProfile(smart, for: saved.id)
+
+        if executionMode == .recovery || habitKind == .negative {
+            var recovery = BadHabitRecoveryPersistence.profile(for: saved.id)
+            let cleanId = recoveryIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanId.isEmpty { recovery.newIdentity = cleanId }
+            let cleanCost = recoveryCostText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanCost.isEmpty {
+                var rest = recovery.costReasons.filter { $0 != cleanCost }
+                rest.insert(cleanCost, at: 0)
+                recovery.costReasons = rest
+            }
+            let cleanAlt = recoveryAlternativeText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanAlt.isEmpty {
+                var rest = recovery.healthyAlternatives.filter { $0 != cleanAlt }
+                rest.insert(cleanAlt, at: 0)
+                recovery.healthyAlternatives = rest
+            }
+            BadHabitRecoveryPersistence.saveProfile(recovery, for: saved.id)
+        }
+
         var data = priorityData
         DailyPriorityStore.setHabit(saved.id, pinned: isPriorityToday, in: &data)
         if data != priorityData {
@@ -800,7 +1211,10 @@ struct AddEditHabitView: View {
             minimumVersion = tpl.minimumVersion
             iconManuallyChosen = true
             colorManuallyChosen = true
-            if let target = tpl.targetCount {
+            if AdhkarPeriod.isAdhkarHabit(name: tpl.name) {
+                executionMode = .adhkar
+                habitKind = .done
+            } else if let target = tpl.targetCount {
                 habitKind = .counted
                 targetCount = target
                 unit = tpl.unit
@@ -842,7 +1256,7 @@ private struct HabitTemplateData: Identifiable {
         CueOption(title: "بعد صلاة العصر", icon: "sun.haze.fill", suggestedMinutes: 15 * 60 + 45),
         CueOption(title: "بعد صلاة المغرب", icon: "sunset.fill", suggestedMinutes: 18 * 60),
         CueOption(title: "بعد صلاة العشاء", icon: "moon.stars.fill", suggestedMinutes: 19 * 60 + 45),
-        CueOption(title: "عند الاستيقاظ", icon: "alarm.fill", suggestedMinutes: 6 * 60 + 30),
+        CueOption(title: "بعد الاستيقاظ", icon: "alarm.fill", suggestedMinutes: 6 * 60 + 30),
         CueOption(title: "قبل النوم", icon: "bed.double.fill", suggestedMinutes: 22 * 60)
     ]
 

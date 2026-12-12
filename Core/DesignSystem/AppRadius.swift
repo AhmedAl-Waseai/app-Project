@@ -17,6 +17,9 @@ enum AppRadius {
 
     /// Small controls and chips that are not capsules.
     static let control: CGFloat = 10
+
+    /// Medium containers such as priority rows and compact chips.
+    static let medium: CGFloat = 12
 }
 
 /// Named shadow measurements. Kept subtle so hierarchy comes from surface

@@ -1,40 +1,51 @@
 import SwiftUI
 import SwiftData
-public import Combine
 
-/// مؤقت تركيز تفاعلي للعادات الزمنية (`.duration`) يحدّث التقدّم تلقائياً عند الإكمال.
+/// مؤقت تركيز تفاعلي متصل بـ `FocusSessionCoordinator.shared` لتوحيد الجلسة مع `PersistentFocusBar`
+/// ويدعم العادات الزمنية (`.duration`) والعادات الاختيارية (مثل الفيديوهات والكتب والتكرار).
 struct FocusTimerView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Query(sort: \Habit.createdAt) private var habits: [Habit]
 
     let habit: Habit
     let targetMinutes: Int
+    let day: DayKey
 
-    @State private var remainingSeconds: Int
-    @State private var totalSeconds: Int
-    @State private var isRunning = false
-    @State private var didComplete = false
+    @State private var coordinator = FocusSessionCoordinator.shared
+    @State private var incrementOneUnitOnSave: Bool
 
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private let presets = [5, 15, 25, 45]
+    private let smartProfile: SmartHabitProfile
 
-    init(habit: Habit, targetMinutes: Int) {
+    init(habit: Habit, targetMinutes: Int = 15, day: DayKey = DayKey.today(calendar: .gregorian())) {
         self.habit = habit
-        let safeMinutes = max(targetMinutes, 1)
-        self.targetMinutes = safeMinutes
-        let seconds = safeMinutes * 60
-        _remainingSeconds = State(initialValue: seconds)
-        _totalSeconds = State(initialValue: seconds)
+        self.targetMinutes = max(targetMinutes, 1)
+        self.day = day
+        let profile = HabitSmartPersistence.profile(for: habit.id)
+        self.smartProfile = profile
+        _incrementOneUnitOnSave = State(initialValue: profile.executionMode == .media || profile.executionMode == .repetition)
     }
 
-    private var progress: Double {
-        guard totalSeconds > 0 else { return 0 }
-        let elapsed = totalSeconds - remainingSeconds
-        return min(max(Double(elapsed) / Double(totalSeconds), 0), 1)
+    private var habitKind: HabitKind {
+        HabitProgressService.kind(for: habit.id, in: context)
+    }
+
+    private var isPureDurationHabit: Bool {
+        smartProfile.executionMode == .duration || (habitKind == .duration && smartProfile.executionMode != .media && smartProfile.executionMode != .bookPages)
+    }
+
+    private var unitLabel: String {
+        if smartProfile.executionMode == .media {
+            return smartProfile.mediaConfig.unitLabel
+        }
+        let u = HabitProgressService.config(for: habit.id, in: context)?.unit ?? ""
+        return u.isEmpty ? smartProfile.executionMode.defaultUnit : u
     }
 
     private var formattedTime: String {
-        let mins = remainingSeconds / 60
-        let secs = remainingSeconds % 60
+        let mins = max(0, coordinator.remainingSeconds) / 60
+        let secs = max(0, coordinator.remainingSeconds) % 60
         return String(format: "%02d:%02d", mins, secs)
     }
 
@@ -53,26 +64,41 @@ struct FocusTimerView: View {
                     Text(habit.name)
                         .font(AppTypography.sectionTitle)
 
-                    Text("الهدف: \(targetMinutes) دقيقة")
+                    Text("مدة الجلسة: \(coordinator.targetMinutes) دقيقة")
                         .font(.subheadline)
                         .foregroundStyle(AppColors.secondaryText)
                 }
 
                 CountdownRing(
-                    progress: progress,
-                    tint: didComplete ? AppColors.emerald : habit.color,
+                    progress: coordinator.progress,
+                    tint: coordinator.didComplete ? AppColors.emerald : habit.color,
                     lineWidth: 14,
                     centerValue: formattedTime,
-                    centerSubtitle: didComplete ? "مكتمل" : (isRunning ? "جارٍ التركيز" : "متوقف")
+                    centerSubtitle: coordinator.didComplete ? "مكتمل" : (!coordinator.isPaused ? "جارٍ التركيز" : "متوقف")
                 )
                 .frame(width: 210, height: 210)
+
+                HStack(spacing: AppSpacing.xs) {
+                    ForEach(presets, id: \.self) { mins in
+                        let selected = coordinator.targetMinutes == mins
+                        Button {
+                            coordinator.setPreset(minutes: mins)
+                        } label: {
+                            Text("\(mins) د")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .white : AppColors.secondaryText)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selected ? habit.color : AppColors.secondarySurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
 
                 HStack(spacing: AppSpacing.md) {
                     Button {
                         withAnimation(.snappy) {
-                            isRunning = false
-                            remainingSeconds = totalSeconds
-                            didComplete = false
+                            coordinator.reset()
                         }
                     } label: {
                         Label("إعادة", systemImage: "arrow.counterclockwise")
@@ -81,16 +107,18 @@ struct FocusTimerView: View {
 
                     Button {
                         withAnimation(.snappy) {
-                            isRunning.toggle()
+                            coordinator.togglePause()
                         }
                     } label: {
-                        Label(isRunning ? "إيقاف مؤقت" : "ابدأ", systemImage: isRunning ? "pause.fill" : "play.fill")
+                        Label(
+                            !coordinator.isPaused ? "إيقاف مؤقت" : "ابدأ",
+                            systemImage: !coordinator.isPaused ? "pause.fill" : "play.fill"
+                        )
                     }
                     .buttonStyle(PrimaryButtonStyle())
 
                     Button {
-                        remainingSeconds += 5 * 60
-                        totalSeconds += 5 * 60
+                        coordinator.addMinutes(5)
                     } label: {
                         Text("+5 د")
                             .font(.subheadline.weight(.semibold).monospacedDigit())
@@ -98,11 +126,27 @@ struct FocusTimerView: View {
                     .buttonStyle(SecondaryButtonStyle())
                 }
 
+                if !isPureDurationHabit && habitKind == .counted {
+                    Toggle(isOn: $incrementOneUnitOnSave) {
+                        Text("احتساب +1 \(unitLabel.isEmpty ? "وحدة" : unitLabel) عند إنهاء الجلسة")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .toggleStyle(.switch)
+                    .tint(AppColors.emerald)
+                    .padding(.horizontal, AppSpacing.lg)
+                    .appCard(padding: 12, cornerRadius: 16)
+                }
+
                 Button {
-                    saveProgressAndClose(completedMinutes: targetMinutes)
+                    saveProgressAndClose()
                 } label: {
-                    Label("إكمال وحفظ \(targetMinutes) دقيقة", systemImage: "checkmark.circle.fill")
-                        .frame(maxWidth: 280)
+                    Label(
+                        isPureDurationHabit
+                            ? "إكمال وحفظ \(coordinator.targetMinutes) دقيقة"
+                            : (incrementOneUnitOnSave ? "حفظ الوقت وإنجاز +1 \(unitLabel)" : "حفظ وقت الجلسة فقط"),
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .frame(maxWidth: 300)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(AppColors.emerald)
@@ -111,47 +155,43 @@ struct FocusTimerView: View {
             }
             .padding(AppSpacing.lg)
             .appScreenBackground()
-            .navigationTitle("مؤقت التركيز")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .appIslandInformationalHeader("مؤقت التركيز", onClose: minimizeOrClose)
+            #if os(macOS)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("إغلاق") {
-                        let elapsedMinutes = max((totalSeconds - remainingSeconds) / 60, 0)
-                        if elapsedMinutes > 0 && !didComplete {
-                            let today = DayKey.today(calendar: .gregorian())
-                            let current = HabitProgressService.count(for: habit.id, on: today, in: context)
-                            HabitProgressService.setCount(current + elapsedMinutes, for: habit, on: today, in: context)
-                            try? context.save()
-                        }
-                        dismiss()
-                    }
+                    Button("إغلاق", action: minimizeOrClose)
                 }
             }
-            .onReceive(timer) { _ in
-                guard isRunning else { return }
-                if remainingSeconds > 0 {
-                    remainingSeconds -= 1
-                    if remainingSeconds == 0 {
-                        isRunning = false
-                        didComplete = true
-                        saveProgressAndClose(completedMinutes: targetMinutes)
-                    }
+            #endif
+            .onAppear {
+                coordinator.startOrAttach(habit: habit, targetMinutes: targetMinutes, day: day, autoStart: false)
+            }
+            .onChange(of: coordinator.didComplete) { _, completed in
+                if completed {
+                    saveProgressAndClose()
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 520)
+        .frame(minWidth: 420, minHeight: 540)
         #endif
     }
 
-    private func saveProgressAndClose(completedMinutes: Int) {
-        let today = DayKey.today(calendar: .gregorian())
-        HabitProgressService.setCount(completedMinutes, for: habit, on: today, in: context)
-        try? context.save()
-        WidgetSync.refresh(in: context)
-        Task { await HabitReminder.refresh(habit: habit) }
+    private func minimizeOrClose() {
+        let elapsed = coordinator.totalSeconds - coordinator.remainingSeconds
+        if coordinator.isPaused && elapsed <= 0 {
+            coordinator.clearSession()
+        }
+        dismiss()
+    }
+
+    private func saveProgressAndClose() {
+        coordinator.didComplete = true
+        coordinator.finishAndClear(
+            in: context,
+            habits: habits.isEmpty ? [habit] : habits,
+            incrementOneUnitOnSave: incrementOneUnitOnSave
+        )
         dismiss()
     }
 }

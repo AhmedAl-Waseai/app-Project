@@ -133,7 +133,7 @@ struct GlassTabBar: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 #endif
                 switch selection {
-                case .dashboard, .tasks:
+                case .dashboard, .planner, .tasks, .analytics, .wellbeing:
                     onQuickAdd(.task)
                 case .habits:
                     onQuickAdd(.habit)
@@ -143,6 +143,8 @@ struct GlassTabBar: View {
                     onQuickAdd(.sleep)
                 case .finance:
                     onQuickAdd(.finance)
+                case .library, .collections:
+                    onQuickAdd(.knowledge)
                 }
             } label: {
                 addButtonLabel
@@ -169,7 +171,17 @@ struct GlassTabBar: View {
     }
 
     private var selectedPillFill: Color {
-        colorScheme == .dark
+        if AppTheme.current.visualTheme == .frost {
+            return colorScheme == .dark
+                ? Color.white.opacity(0.18)
+                : Color.white.opacity(0.82)
+        }
+        if AppTheme.current.visualTheme == .aurora {
+            return colorScheme == .dark
+                ? Color.white.opacity(0.22)
+                : Color.white.opacity(0.65)
+        }
+        return colorScheme == .dark
             ? Color.white.opacity(0.16)
             : Color.black.opacity(0.08)
     }

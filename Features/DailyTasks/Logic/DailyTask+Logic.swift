@@ -15,9 +15,9 @@ extension DailyTask {
         day > calendar.startOfDay(for: date)
     }
 
-    func toggle() {
+    func toggle(at date: Date = .now) {
         isDone.toggle()
-        completedAt = isDone ? .now : nil
+        completedAt = isDone ? date : nil
     }
 
     /// ترحيل المهمة إلى اليوم (أو أي يوم آخر)

@@ -41,11 +41,11 @@ private enum GoalHorizon: String, CaseIterable, Identifiable {
     }
 }
 
-private enum GoalsTabMode: String, CaseIterable, Identifiable {
-    case goals = "الأهداف"
-    case routines = "الروتين"
-
-    var id: String { rawValue }
+private enum GoalStatsFilter: Equatable {
+    case all
+    case active
+    case overdue
+    case completed
 }
 
 struct GoalsView: View {
@@ -53,21 +53,38 @@ struct GoalsView: View {
 
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppShell.self) private var shell
+    @Environment(AppTheme.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
     @Query(sort: \Goal.createdAt) private var goals: [Goal]
     @Query(sort: \DailyTask.createdAt) private var tasks: [DailyTask]
     @Query(sort: \Habit.createdAt) private var habits: [Habit]
     @Query private var links: [GoalTaskLink]
 
-    @State private var tabMode: GoalsTabMode = .goals
-    @State private var activeSheet: GoalSheet?
+    @State private var statsFilter: GoalStatsFilter = .all
+    @State private var activeSheet: GoalSheet? = nil
     @State private var goalToDelete: Goal?
     @State private var selectedGoalID: UUID?
+    @State private var deepLinkedGoal: Goal?
     @State private var goalForTaskPicker: Goal?
-    @State private var showsInspector = true
-    @State private var showsRoutineEditor = false
-    @State private var editingRoutine: Routine? = nil
-    @State private var routineStoreRevision = UUID()
+    @AppStorage(AppSettingsKeys.macGoalsInspectorVisible) private var showsInspector = true
+    @State private var goalStoreRevision = UUID()
+    #if os(macOS)
+    @AppStorage(AppSettingsKeys.macGoalsViewMode) private var macViewModeRaw = MacGoalsDisplayMode.timeline.rawValue
+    @State private var searchText = ""
+    @State private var tableSelection: Set<UUID> = []
+    @State private var tableSortOrder: [KeyPathComparator<GoalTableRowModel>] = [
+        .init(\.deadlineSortKey, order: .forward)
+    ]
+    @State private var visibleTableColumns: Set<GoalsTableColumn> = TableColumnPreferencesStore.load(
+        forKey: AppSettingsKeys.macGoalsTableColumns,
+        defaultColumns: GoalsTableColumn.defaultVisible
+    )
+    @State private var tableStatusFilter: GoalTableStatusFilter = .all
+    @State private var tableOnlyOverdue = false
+    @State private var pendingBulkStatus: GoalStatus?
+    #endif
 
     private var activeGoals: [Goal] {
         goals
@@ -115,34 +132,15 @@ struct GoalsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("الوضع", selection: $tabMode) {
-                ForEach(GoalsTabMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, AppSpacing.md)
-            .padding(.vertical, AppSpacing.xs)
-            .frame(maxWidth: 420)
+            #if os(iOS)
+            iPhoneGoalsHeaderBar
+            #endif
 
-            if tabMode == .routines {
-                RoutinesWorkspaceView(
-                    habits: habits,
-                    revision: $routineStoreRevision,
-                    onCreate: {
-                        editingRoutine = nil
-                        showsRoutineEditor = true
-                    },
-                    onEdit: { routine in
-                        editingRoutine = routine
-                        showsRoutineEditor = true
-                    }
-                )
-            } else if goals.isEmpty {
+            if goals.isEmpty {
                 EmptyStateView(
                     title: "لا توجد أهداف بعد",
                     systemImage: "target",
-                    description: "حدّد هدفاً طويل المدى، ثم اربط به المهام أو العادات لتتابعه على الخط الزمني.",
+                    description: "حدّد هدفاً طويل المدى، ثم اربط به المهام لتتابعه على الخط الزمني.",
                     actionTitle: "هدف جديد",
                     action: { activeSheet = .add }
                 )
@@ -157,7 +155,11 @@ struct GoalsView: View {
             }
         }
         .appScreenBackground()
-        .appNativeNavigation(tabMode == .goals ? "الأهداف" : "الروتين", displayMode: .inline)
+        #if os(macOS)
+        .appNativeNavigation("الأهداف", displayMode: .inline)
+        #else
+        .toolbar(showsCloseButton ? .visible : .hidden, for: .navigationBar)
+        #endif
         .toolbar {
             if showsCloseButton {
                 ToolbarItem(placement: .cancellationAction) {
@@ -166,7 +168,19 @@ struct GoalsView: View {
             }
 
             #if os(macOS)
-            if tabMode == .goals && !goals.isEmpty {
+            if !goals.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Picker("وضع العرض", selection: $macViewModeRaw) {
+                        ForEach(MacGoalsDisplayMode.allCases) { mode in
+                            Label(mode.title, systemImage: mode.systemImage)
+                                .tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .help("التبديل بين الخط الزمني والجدول")
+                }
+
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         withAnimation(.snappy) { showsInspector.toggle() }
@@ -175,29 +189,48 @@ struct GoalsView: View {
                     }
                 }
             }
-            #endif
 
-            #if os(macOS)
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    if tabMode == .goals {
-                        activeSheet = .add
-                    } else {
-                        editingRoutine = nil
-                        showsRoutineEditor = true
-                    }
+                    activeSheet = .add
                 } label: {
-                    Label(tabMode == .goals ? "هدف جديد" : "روتين جديد", systemImage: "plus")
+                    Label("هدف جديد", systemImage: "plus")
                 }
             }
             #endif
         }
-        .sheet(isPresented: $showsRoutineEditor, onDismiss: { routineStoreRevision = UUID() }) {
-            RoutineEditorView(routine: editingRoutine, habits: habits) {
-                routineStoreRevision = UUID()
+        #if os(macOS)
+        .searchable(text: $searchText, prompt: "ابحث في الأهداف")
+        .onChange(of: tableSelection) { _, newSelection in
+            if newSelection.count == 1, let firstID = newSelection.first {
+                selectedGoalID = firstID
             }
-            .appSheetPresentation()
         }
+        .onChange(of: visibleTableColumns) { _, newColumns in
+            TableColumnPreferencesStore.save(newColumns, forKey: AppSettingsKeys.macGoalsTableColumns)
+        }
+        .confirmationDialog(
+            pendingBulkStatus.map { "تغيير حالة \(tableSelection.count) أهداف إلى «\($0.title)»؟" } ?? "",
+            isPresented: Binding(
+                get: { pendingBulkStatus != nil },
+                set: { if !$0 { pendingBulkStatus = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let status = pendingBulkStatus {
+                Button("تأكيد") {
+                    GoalsTableEngine.applySafeBulkStatus(status, to: tableSelection, goals: goals, in: context)
+                    tableSelection.removeAll()
+                    pendingBulkStatus = nil
+                }
+                Button("إلغاء", role: .cancel) {
+                    pendingBulkStatus = nil
+                }
+            }
+        } message: {
+            Text("سيتم تحديث حالة الأهداف المحددة فقط دون منح نقاط XP أو تغيير التقدم المحسوب.")
+        }
+        #endif
         .sheet(item: $activeSheet) { sheet in
             Group {
                 switch sheet {
@@ -210,6 +243,21 @@ struct GoalsView: View {
         .sheet(item: $goalForTaskPicker) { goal in
             GoalTaskPickerView(goal: goal)
                 .appSheetPresentation()
+        }
+        #if os(iOS)
+        .navigationDestination(item: $deepLinkedGoal) { goal in
+            GoalDetailView(goal: goal)
+        }
+        #endif
+        .task(id: shell.pendingTappedGoalID) {
+            guard let targetID = shell.pendingTappedGoalID else { return }
+            shell.pendingTappedGoalID = nil
+            guard let goal = goals.first(where: { $0.id == targetID }) else { return }
+            #if os(macOS)
+            selectedGoalID = goal.id
+            #else
+            deepLinkedGoal = goal
+            #endif
         }
         .onAppear(perform: pruneOrphans)
         .confirmationDialog(
@@ -228,143 +276,302 @@ struct GoalsView: View {
         } message: { _ in
             Text("ستبقى المهام المرتبطة كما هي، وسيُفك ارتباطها بالهدف فقط.")
         }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: .macToggleInspector)) { _ in
+            withAnimation(.snappy) { showsInspector.toggle() }
+        }
+        #endif
     }
 
     // MARK: - iPhone Vertical Horizon Timeline
 
-    private var iPhoneVerticalTimeline: some View {
-        List {
-            Section {
-                iPhoneOverviewStrip
-                    .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
-                    .listRowBackground(AppColors.cardBackground)
+    private var overallActiveProgress: Double {
+        guard !activeGoals.isEmpty else { return completedGoals.isEmpty ? 0 : 1 }
+        let sum = activeGoals.reduce(0.0) { acc, goal in
+            let ext = GoalRoutinePersistence.extendedData(for: goal.id)
+            return acc + GoalIntelligenceEngine.weightedFraction(for: goal, tasks: tasks, links: links, habits: habits, extended: ext)
+        }
+        return sum / Double(activeGoals.count)
+    }
+
+    #if os(iOS)
+    private var iPhoneGoalsHeaderBar: some View {
+        let ringColors = theme.colorIdentity.rainbowProgressColors
+        return HStack(spacing: 12) {
+            Button {
+                activeSheet = .add
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(theme.colorIdentity.softTintText)
+                    .frame(width: 40, height: 40)
+                    .modifier(AppGlassSurface(shape: Circle(), interactive: true))
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("هدف جديد")
 
-            ForEach(GoalHorizon.allCases) { horizon in
-                let bucket = goals(in: horizon)
-                if !bucket.isEmpty {
-                    Section {
-                        ForEach(Array(bucket.enumerated()), id: \.element.id) { index, goal in
-                            HStack(alignment: .top, spacing: AppSpacing.sm) {
-                                TimelineSpineNode(
-                                    state: horizon.spineState,
-                                    isLast: index == bucket.count - 1
-                                )
-                                .padding(.top, 16)
+            Spacer(minLength: 8)
 
-                                goalNavigationRow(goal)
+            HStack(spacing: 8) {
+                Text("الأهداف")
+                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    .foregroundStyle(Color.primary)
+
+                ZStack {
+                    Circle()
+                        .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 3)
+                    Circle()
+                        .trim(from: 0, to: max(overallActiveProgress, 0.12))
+                        .stroke(
+                            AngularGradient(
+                                colors: ringColors + [ringColors.first ?? AppColors.accent],
+                                center: .center,
+                                startAngle: .degrees(-90),
+                                endAngle: .degrees(270)
+                            ),
+                            style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: theme.colorIdentity.accent.opacity(0.5), radius: 4)
+                }
+                .frame(width: 22, height: 22)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 40)
+            .modifier(AppGlassSurface(shape: Capsule()))
+
+            Spacer(minLength: 8)
+
+            Color.clear.frame(width: 40, height: 40)
+        }
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.top, 2)
+        .padding(.bottom, AppSpacing.sm)
+    }
+    #endif
+
+    private var unlinkedActiveGoal: Goal? {
+        _ = goalStoreRevision
+        return activeGoals.first { goal in
+            let prog = goal.progress(tasks: tasks, links: links)
+            let ext = GoalRoutinePersistence.extendedData(for: goal.id)
+            return prog.total == 0 && ext.milestones.isEmpty && ext.target == nil
+        }
+    }
+
+    private var iPhoneVerticalTimeline: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: AppSpacing.md) {
+                iPhoneOverviewStrip
+
+                if statsFilter == .all || statsFilter == .active || statsFilter == .overdue {
+                    ForEach(GoalHorizon.allCases) { horizon in
+                        let shouldShow = statsFilter != .overdue || horizon == .overdue
+                        let bucket = shouldShow ? goals(in: horizon) : []
+                        if !bucket.isEmpty {
+                            iPhoneSectionHeader(
+                                title: horizon.rawValue,
+                                systemImage: horizon == .overdue ? "exclamationmark.triangle.fill" : "calendar",
+                                tint: horizon.tint,
+                                count: bucket.count
+                            )
+                            ForEach(bucket) { goal in
+                                goalGlassCard(goal, glowTint: horizon.tint)
                             }
                         }
-                    } header: {
-                        SectionHeader(
-                            title: horizon.rawValue,
-                            systemImage: horizon == .overdue ? "exclamationmark.triangle.fill" : "calendar",
-                            tint: horizon.tint,
-                            count: bucket.count
-                        )
                     }
                 }
-            }
 
-            if !pausedGoals.isEmpty {
-                Section {
+                if statsFilter == .all && !pausedGoals.isEmpty {
+                    iPhoneSectionHeader(title: "متوقفة مؤقتاً", systemImage: "pause.circle.fill", tint: AppColors.luminousAmber, count: pausedGoals.count)
                     ForEach(pausedGoals) { goal in
-                        goalNavigationRow(goal)
+                        goalGlassCard(goal, glowTint: AppColors.luminousAmber)
                     }
-                } header: {
-                    SectionHeader(title: "متوقفة مؤقتاً", systemImage: "pause.circle.fill", tint: AppColors.luminousAmber, count: pausedGoals.count)
                 }
-            }
 
-            if !completedGoals.isEmpty {
-                Section {
-                    ForEach(Array(completedGoals.enumerated()), id: \.element.id) { index, goal in
-                        HStack(alignment: .top, spacing: AppSpacing.sm) {
-                            TimelineSpineNode(
-                                state: .completed,
-                                isLast: index == completedGoals.count - 1
-                            )
-                            .padding(.top, 16)
-
-                            goalNavigationRow(goal)
-                        }
-                    }
-                } header: {
-                    SectionHeader(
+                if (statsFilter == .all || statsFilter == .completed) && !completedGoals.isEmpty {
+                    iPhoneSectionHeader(
                         title: "مكتملة",
                         systemImage: "checkmark.seal.fill",
                         tint: AppColors.emerald,
                         count: completedGoals.count
                     )
+                    ForEach(completedGoals) { goal in
+                        goalGlassCard(goal, glowTint: AppColors.emerald)
+                    }
                 }
-            }
 
-            if !archivedGoals.isEmpty {
-                Section {
+                if statsFilter == .all && !archivedGoals.isEmpty {
+                    iPhoneSectionHeader(title: "مؤرشفة", systemImage: "archivebox.fill", tint: AppColors.secondaryText, count: archivedGoals.count)
                     ForEach(archivedGoals) { goal in
-                        goalNavigationRow(goal)
+                        goalGlassCard(goal, glowTint: AppColors.secondaryText)
                     }
-                } header: {
-                    SectionHeader(title: "مؤرشفة", systemImage: "archivebox.fill", tint: AppColors.secondaryText, count: archivedGoals.count)
                 }
+
+                if let unlinkedGoal = unlinkedActiveGoal, statsFilter == .all {
+                    smartBreakdownBanner(for: unlinkedGoal)
+                }
+
+                if hasNoGoalsForCurrentFilter {
+                    iPhoneEmptyFilterCard
+                }
+            }
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.top, AppSpacing.xs)
+            .padding(.bottom, 100)
+        }
+    }
+
+    private func iPhoneSectionHeader(title: String, systemImage: String, tint: Color, count: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+                .frame(width: 26, height: 26)
+                .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            Text(title)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(Color.primary)
+
+            Text("\(count)")
+                .font(.caption2.monospacedDigit().weight(.bold))
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+                .background(tint.opacity(0.16), in: Circle())
+
+            Spacer()
+        }
+        .padding(.top, 4)
+    }
+
+    private func smartBreakdownBanner(for goal: Goal) -> some View {
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: "wand.and.stars")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AppColors.luminousAmber)
+                .frame(width: 34, height: 34)
+                .background(AppColors.luminousAmber.opacity(0.16), in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("خطوات ذكية لـ «\(goal.title)»")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.primary)
+                Text("هذا الهدف بلا مهام أو معالم — قسّمه تلقائياً إلى 4 خطوات عملية")
+                    .font(.caption2)
+                    .foregroundStyle(AppColors.secondaryText)
+                    .lineLimit(2)
             }
 
-            let recs = GoalSmartEngine.recommendedGoals(from: habits, existingGoals: goals)
-            if !recs.isEmpty {
-                Section {
-                    ForEach(recs) { rec in
-                        HStack(spacing: AppSpacing.sm) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rec.title)
-                                    .font(.subheadline.weight(.semibold))
-                                Text(rec.details)
-                                    .font(.caption2)
-                                    .foregroundStyle(AppColors.secondaryText)
-                            }
-                            Spacer()
-                            Button("إضافة") {
-                                adoptRecommendation(rec)
-                            }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                        }
-                        .listRowBackground(AppColors.cardBackground)
-                    }
-                } header: {
-                    SectionHeader(title: "اقتراحات ذكية من عاداتك", systemImage: "sparkles", tint: AppColors.accent)
-                }
+            Spacer(minLength: 4)
+
+            Button("تقسيم ذكي") {
+                generateSmartMilestones(for: goal)
             }
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(theme.colorIdentity.accent, in: Capsule())
+            .buttonStyle(.plain)
         }
-        #if os(iOS)
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(.compact)
-        #else
-        .listStyle(.inset)
-        #endif
-        .scrollContentBackground(.hidden)
+        .padding(14)
+        .background(goalsCardBackground(glowTint: AppColors.luminousAmber))
+    }
+
+    private func goalsCardBackground(glowTint: Color) -> some View {
+        RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .fill(colorScheme == .dark ? Color.white.opacity(0.05) : AppColors.cardBackground)
+            .overlay {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [glowTint.opacity(0.55), AppColors.cardStroke, glowTint.opacity(0.25)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .shadow(color: glowTint.opacity(colorScheme == .dark ? 0.16 : 0.06), radius: 12, y: 4)
     }
 
     private var iPhoneOverviewStrip: some View {
-        HStack(spacing: AppSpacing.md) {
-            overviewMetric(title: "نشطة", value: "\(activeGoals.count)", tint: AppColors.electricIndigo)
-            Divider().frame(height: 24)
-            overviewMetric(title: "متأخرة", value: "\(overdueGoals.count)", tint: overdueGoals.isEmpty ? AppColors.secondaryText : AppColors.crimson)
-            Divider().frame(height: 24)
-            overviewMetric(title: "مكتملة", value: "\(completedGoals.count)", tint: AppColors.emerald)
+        HStack(spacing: AppSpacing.sm) {
+            overviewMetric(title: "نشطة", value: "\(activeGoals.count)", tint: theme.colorIdentity.softTintText, filter: .active)
+            Divider().frame(height: 26)
+            overviewMetric(title: "متأخرة", value: "\(overdueGoals.count)", tint: AppColors.luminousAmber, filter: .overdue)
+            Divider().frame(height: 26)
+            overviewMetric(title: "مكتملة", value: "\(completedGoals.count)", tint: AppColors.emerald, filter: .completed)
+        }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .background(goalsCardBackground(glowTint: theme.colorIdentity.accent))
+    }
+
+    private func overviewMetric(title: String, value: String, tint: Color, filter: GoalStatsFilter) -> some View {
+        let isSelected = statsFilter == filter
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                statsFilter = isSelected ? .all : filter
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Text(value)
+                    .font(.system(.title3, design: .rounded, weight: .bold).monospacedDigit())
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption2.weight(isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? tint : AppColors.secondaryText)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(tint.opacity(0.14))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title): \(value)")
+        .accessibilityHint(isSelected ? "اضغط لإلغاء التصفية" : "اضغط لتصفية الأهداف حسب \(title)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var hasNoGoalsForCurrentFilter: Bool {
+        switch statsFilter {
+        case .all:
+            return false
+        case .active:
+            return activeGoals.isEmpty
+        case .overdue:
+            return overdueGoals.isEmpty
+        case .completed:
+            return completedGoals.isEmpty
         }
     }
 
-    private func overviewMetric(title: String, value: String, tint: Color) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(AppTypography.metric)
-                .foregroundStyle(tint)
-            Text(title)
-                .font(.caption2)
+    private var iPhoneEmptyFilterCard: some View {
+        VStack(spacing: AppSpacing.sm) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.title2)
                 .foregroundStyle(AppColors.secondaryText)
+            Text("لا توجد أهداف ضمن هذا التصنيف")
+                .font(.subheadline.weight(.semibold))
+            Button("عرض كل الأهداف") {
+                withAnimation(.snappy) { statsFilter = .all }
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(theme.colorIdentity.accent, in: Capsule())
+            .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity)
+        .padding(.vertical, AppSpacing.lg)
+        .background(goalsCardBackground(glowTint: theme.colorIdentity.accent))
     }
 
     // MARK: - macOS Adaptive Visual Timeline + Live Inspector
@@ -375,17 +582,23 @@ struct GoalsView: View {
         let showSideInspector = showsInspector && sizeClass != .compact && selectedGoal != nil
 
         return HStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    macOSOverviewStrip
+            Group {
+                if macViewMode == .table {
+                    macOSGoalsTableWorkspace
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: AppSpacing.lg) {
+                            macOSOverviewStrip
 
-                    if !activeGoals.isEmpty {
-                        macOSVisualTimeline
+                            if !activeGoals.isEmpty {
+                                macOSVisualTimeline
+                            }
+
+                            macOSGroupedGoalsList
+                        }
+                        .padding(AppSpacing.lg)
                     }
-
-                    macOSGroupedGoalsList
                 }
-                .padding(AppSpacing.lg)
             }
             .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -394,11 +607,13 @@ struct GoalsView: View {
                 GoalInspectorPane(
                     goal: goal,
                     tasks: tasks,
+                    habits: habits,
                     links: links,
                     onEdit: { activeSheet = .edit(goal) },
                     onLinkTasks: { goalForTaskPicker = goal },
                     onToggleComplete: { setCompletion(!goal.isCompleted, for: goal) },
-                    onDelete: { goalToDelete = goal }
+                    onDelete: { goalToDelete = goal },
+                    onClose: { withAnimation(.snappy) { showsInspector = false } }
                 )
                 .frame(width: inspectorWidth)
                 .frame(maxHeight: .infinity)
@@ -407,9 +622,206 @@ struct GoalsView: View {
         }
     }
 
+    private var macViewMode: MacGoalsDisplayMode {
+        MacGoalsDisplayMode(rawValue: macViewModeRaw) ?? .timeline
+    }
+
+    private var filteredGoalTableRows: [GoalTableRowModel] {
+        _ = goalStoreRevision
+        let base = GoalsTableEngine.buildRows(
+            goals: goals,
+            tasks: tasks,
+            links: links,
+            habits: habits
+        )
+        let filtered = GoalsTableEngine.filter(
+            base,
+            statusFilter: tableStatusFilter,
+            onlyOverdue: tableOnlyOverdue,
+            searchQuery: searchText
+        )
+        return filtered.sorted(using: tableSortOrder)
+    }
+
+    private var macOSGoalsTableWorkspace: some View {
+        let rows = filteredGoalTableRows
+
+        return VStack(spacing: 0) {
+            HStack(spacing: AppSpacing.sm) {
+                Picker("الحالة", selection: $tableStatusFilter) {
+                    ForEach(GoalTableStatusFilter.allCases) { st in
+                        Text(st.rawValue).tag(st)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 130)
+
+                Toggle("المتأخرة فقط", isOn: $tableOnlyOverdue)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                Spacer()
+
+                Menu {
+                    ForEach(GoalsTableColumn.allCases) { col in
+                        Toggle(col.title, isOn: Binding(
+                            get: { visibleTableColumns.contains(col) },
+                            set: { isVisible in
+                                if col.isRequired { return }
+                                if isVisible {
+                                    visibleTableColumns.insert(col)
+                                } else {
+                                    visibleTableColumns.remove(col)
+                                }
+                            }
+                        ))
+                        .disabled(col.isRequired)
+                    }
+                } label: {
+                    Label("الأعمدة", systemImage: "viewfinder.rectangular")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.vertical, 8)
+            .background(AppColors.secondarySurface.opacity(0.6))
+
+            if !tableSelection.isEmpty {
+                Divider()
+                HStack(spacing: AppSpacing.sm) {
+                    Text("تم تحديد \(tableSelection.count)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(AppColors.accent)
+
+                    Button("تنشيط") {
+                        pendingBulkStatus = .active
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("إيقاف مؤقت") {
+                        pendingBulkStatus = .paused
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("أرشفة") {
+                        pendingBulkStatus = .archived
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    if tableSelection.count == 1, let singleID = tableSelection.first {
+                        Button("فتح التفاصيل") {
+                            selectedGoalID = singleID
+                            showsInspector = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    Button("إلغاء التحديد") {
+                        tableSelection.removeAll()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                .padding(.horizontal, AppSpacing.md)
+                .padding(.vertical, 6)
+                .background(AppColors.accent.opacity(0.08))
+            }
+
+            Divider()
+
+            Table(rows, selection: $tableSelection, sortOrder: $tableSortOrder) {
+                TableColumn("اسم الهدف", value: \.title) { row in
+                    HStack(spacing: 6) {
+                        Image(systemName: "target")
+                            .foregroundStyle(row.isOverdue ? AppColors.crimson : AppColors.goalPlum)
+                        Text(row.title)
+                            .lineLimit(1)
+                    }
+                    .contextMenu {
+                        if let goal = goals.first(where: { $0.id == row.id }) {
+                            Button("فتح التفاصيل في Inspector", systemImage: "sidebar.right") {
+                                selectedGoalID = goal.id
+                                showsInspector = true
+                            }
+                            Button("ربط مهام", systemImage: "checklist") {
+                                goalForTaskPicker = goal
+                            }
+                            Button("تعديل", systemImage: "pencil") {
+                                activeSheet = .edit(goal)
+                            }
+                        }
+                    }
+                }
+                .width(min: 180, ideal: 240)
+
+                if visibleTableColumns.contains(.status) {
+                    TableColumn("الحالة", value: \.statusRaw) { row in
+                        Text(row.statusTitle)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(row.isOverdue ? AppColors.crimson : AppColors.secondaryText)
+                    }
+                    .width(min: 75, ideal: 95)
+                }
+
+                if visibleTableColumns.contains(.progress) {
+                    TableColumn("التقدم الفعلي", value: \.actualProgress) { row in
+                        HStack(spacing: 6) {
+                            ProgressBar(fraction: row.actualProgress, tint: AppColors.goalPlum, height: 5)
+                                .frame(width: 60)
+                            Text(row.progressLabel)
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                        }
+                    }
+                    .width(min: 100, ideal: 120)
+                }
+
+                if visibleTableColumns.contains(.targetValue) {
+                    TableColumn("القيمة المستهدفة", value: \.targetSortValue) { row in
+                        Text(row.targetValueLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(AppColors.secondaryText)
+                    }
+                    .width(min: 95, ideal: 120)
+                }
+
+                if visibleTableColumns.contains(.deadline) {
+                    TableColumn("الموعد النهائي", value: \.deadlineSortKey) { row in
+                        if let deadline = row.deadline {
+                            Text(deadline, format: .dateTime.day().month(.abbreviated).year().locale(AppLocale.arabic))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(row.isOverdue ? AppColors.crimson : AppColors.secondaryText)
+                        } else {
+                            Text("—")
+                                .font(.caption2)
+                                .foregroundStyle(AppColors.secondaryText)
+                        }
+                    }
+                    .width(min: 90, ideal: 115)
+                }
+
+                if visibleTableColumns.contains(.milestones) {
+                    TableColumn("المعالم", value: \.milestonesDoneCount) { row in
+                        Text(row.milestonesCount == 0 ? "—" : "\(row.milestonesDoneCount)/\(row.milestonesCount)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(AppColors.secondaryText)
+                    }
+                    .width(min: 65, ideal: 80)
+                }
+            }
+        }
+    }
+
     private var macOSOverviewStrip: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: AppSpacing.md)], spacing: AppSpacing.md) {
+        let avgPct = Int((overallActiveProgress * 100).rounded())
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: AppSpacing.md)], spacing: AppSpacing.md) {
             overviewTile(title: "أهداف نشطة", value: "\(activeGoals.count)", tint: AppColors.electricIndigo, icon: "target")
+            overviewTile(title: "متوسط التقدم", value: "\(avgPct)٪", tint: theme.colorIdentity.secondaryAccent, icon: "chart.pie.fill")
             overviewTile(title: "متأخرة", value: "\(overdueGoals.count)", tint: overdueGoals.isEmpty ? AppColors.secondaryText : AppColors.crimson, icon: "exclamationmark.triangle.fill")
             overviewTile(title: "تتقدم جيداً", value: "\(onTrackGoals.count)", tint: AppColors.brightTeal, icon: "chart.line.uptrend.xyaxis")
             overviewTile(title: "مكتملة", value: "\(completedGoals.count)", tint: AppColors.emerald, icon: "checkmark.seal.fill")
@@ -429,7 +841,7 @@ struct GoalsView: View {
             }
             Spacer(minLength: 0)
         }
-        .appCard(padding: 12)
+        .appCard(padding: 12, glowTint: tint)
     }
 
     private var macOSVisualTimeline: some View {
@@ -482,7 +894,7 @@ struct GoalsView: View {
                 }
                 .frame(height: CGFloat(activeGoals.count) * 44 + 8)
             }
-            .appCard(padding: 14)
+            .appCard(padding: 14, glowTint: AppColors.emberCoral)
         }
     }
 
@@ -567,6 +979,7 @@ struct GoalsView: View {
                                     GoalRow(
                                         goal: goal,
                                         progress: goal.progress(tasks: tasks, links: links),
+                                        healthLabel: goalHealth(for: goal),
                                         isSelected: selectedGoal?.id == goal.id
                                     )
                                     .padding(.horizontal, AppSpacing.sm)
@@ -614,11 +1027,66 @@ struct GoalsView: View {
 
     // MARK: - Helpers
 
-    private func goalNavigationRow(_ goal: Goal) -> some View {
-        NavigationLink {
+    private func goalGlassCard(_ goal: Goal, glowTint: Color) -> some View {
+        _ = goalStoreRevision
+        let prog = goal.progress(tasks: tasks, links: links)
+        let ext = GoalRoutinePersistence.extendedData(for: goal.id)
+        let combined = GoalIntelligenceEngine.weightedFraction(for: goal, tasks: tasks, links: links, habits: habits, extended: ext)
+
+        return NavigationLink {
             GoalDetailView(goal: goal)
         } label: {
-            GoalRow(goal: goal, progress: goal.progress(tasks: tasks, links: links))
+            GoalRow(
+                goal: goal,
+                progress: prog,
+                extended: ext,
+                combinedFraction: combined,
+                healthLabel: goalHealth(for: goal),
+                showsChevron: true,
+                onLinkTasks: { goalForTaskPicker = goal }
+            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(goalsCardBackground(glowTint: glowTint))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            goalContextMenu(goal)
+        } preview: {
+            goalPreviewCard(goal)
+        }
+    }
+
+    private func goalHealth(for goal: Goal) -> (text: String, tint: Color)? {
+        guard !goal.isCompleted, goal.status == .active else { return nil }
+        let linked = GoalLinkService.linkedTasks(for: goal, tasks: tasks, links: links)
+        guard !linked.isEmpty else { return nil }
+        let twoWeeksAgo = Calendar.gregorian().date(byAdding: .day, value: -14, to: .now) ?? .now
+        let oneWeekAgo = Calendar.gregorian().date(byAdding: .day, value: -7, to: .now) ?? .now
+        let hasRecentProgress = linked.contains { ($0.completedAt ?? .distantPast) >= twoWeeksAgo }
+        if !hasRecentProgress && goal.createdAt <= oneWeekAgo {
+            return ("متوقف", AppColors.luminousAmber)
+        }
+        if let target = goal.targetDate {
+            let totalSpan = max(1, target.timeIntervalSince(goal.createdAt))
+            let elapsed = max(0, Date.now.timeIntervalSince(goal.createdAt))
+            let elapsedRatio = min(1.0, elapsed / totalSpan)
+            let prog = goal.progress(tasks: tasks, links: links).fraction
+            if elapsedRatio > 0.25 && prog + 0.15 < elapsedRatio {
+                return ("يحتاج تسريع", AppColors.emberCoral)
+            }
+            return ("على المسار", AppColors.emerald)
+        }
+        return nil
+    }
+
+    private func goalNavigationRow(_ goal: Goal) -> some View {
+        let ext = GoalRoutinePersistence.extendedData(for: goal.id)
+        let combined = GoalIntelligenceEngine.weightedFraction(for: goal, tasks: tasks, links: links, habits: habits, extended: ext)
+        return NavigationLink {
+            GoalDetailView(goal: goal)
+        } label: {
+            GoalRow(goal: goal, progress: goal.progress(tasks: tasks, links: links), extended: ext, combinedFraction: combined)
         }
         .contextMenu {
             goalContextMenu(goal)
@@ -671,6 +1139,12 @@ struct GoalsView: View {
 
     @ViewBuilder
     private func goalContextMenu(_ goal: Goal) -> some View {
+        Button("ربط مهام", systemImage: "checklist") { goalForTaskPicker = goal }
+        if GoalRoutinePersistence.extendedData(for: goal.id).milestones.isEmpty {
+            Button("تقسيم ذكي لمعالم", systemImage: "wand.and.stars") {
+                generateSmartMilestones(for: goal)
+            }
+        }
         Button("تعديل", systemImage: "pencil") { activeSheet = .edit(goal) }
         Divider()
         ForEach(GoalStatus.allCases) { st in
@@ -682,13 +1156,18 @@ struct GoalsView: View {
         Button("حذف", systemImage: "trash", role: .destructive) { goalToDelete = goal }
     }
 
+    private func generateSmartMilestones(for goal: Goal) {
+        let generated = GoalSmartEngine.smallStepBreakdown(for: goal.title)
+        GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
+            ext.milestones.append(contentsOf: generated)
+            ext.history.insert(GoalHistoryEvent(title: "تقسيم ذكي إلى \(generated.count) معالم"), at: 0)
+        }
+        goalStoreRevision = UUID()
+    }
+
     private func setStatus(_ newStatus: GoalStatus, for goal: Goal) {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
-            goal.status = newStatus
-            goal.completedAt = newStatus == .completed ? .now : nil
-        }
-        GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
-            ext.history.insert(GoalHistoryEvent(title: "تغيير الحالة إلى «\(newStatus.title)»"), at: 0)
+            _ = ActivityProgressEngine.setGoalStatus(goal, to: newStatus, in: context)
         }
         try? context.save()
     }
@@ -712,10 +1191,12 @@ struct GoalsView: View {
 
     private func delete(_ goal: Goal) {
         GoalLinkService.removeLinks(forGoalID: goal.id, from: links, in: context)
+        ActivityProgressEngine.cleanupOrphansForDeletedGoal(id: goal.id)
         withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
             context.delete(goal)
         }
         try? context.save()
+        WidgetSync.refresh(in: context)
     }
 
     private func pruneOrphans() {
@@ -735,11 +1216,13 @@ private struct GoalInspectorPane: View {
     @Environment(\.modelContext) private var context
     let goal: Goal
     let tasks: [DailyTask]
+    let habits: [Habit]
     let links: [GoalTaskLink]
     let onEdit: () -> Void
     let onLinkTasks: () -> Void
     let onToggleComplete: () -> Void
     let onDelete: () -> Void
+    let onClose: () -> Void
 
     @State private var extended: GoalExtendedData = GoalExtendedData()
     @State private var newMilestoneTitle = ""
@@ -752,6 +1235,11 @@ private struct GoalInspectorPane: View {
         GoalLinkService.linkedTasks(for: goal, tasks: tasks, links: links).sorted { $0.day < $1.day }
     }
 
+    private var linkedHabits: [Habit] {
+        let ids = Set(extended.linkedHabitIDs)
+        return habits.filter { ids.contains($0.id) }
+    }
+
     private var tint: Color {
         goal.isCompleted
             ? AppColors.emerald
@@ -761,12 +1249,14 @@ private struct GoalInspectorPane: View {
     var body: some View {
         let days = goal.daysUntilTarget()
 
-        ScrollView {
+        MacInspectorShell(
+            title: "تفاصيل الهدف",
+            subtitle: goal.status.title,
+            systemImage: "target",
+            onClose: onClose
+        ) {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 HStack {
-                    Text("تفاصيل الهدف")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(AppColors.secondaryText)
                     Spacer()
                     Button("تعديل", action: onEdit)
                         .font(.caption.weight(.semibold))
@@ -899,7 +1389,7 @@ private struct GoalInspectorPane: View {
                             ForEach(Array(linkedTasks.prefix(5).enumerated()), id: \.element.id) { index, task in
                                 HStack(spacing: 6) {
                                     CompletionButton(isDone: task.isDone, tint: tint) {
-                                        withAnimation(.snappy) { task.toggle() }
+                                        withAnimation(.snappy) { _ = ActivityProgressEngine.toggleTask(task, in: context) }
                                         try? context.save()
                                     }
                                     .scaleEffect(0.82)
@@ -925,6 +1415,57 @@ private struct GoalInspectorPane: View {
                     }
                 }
 
+                if !linkedHabits.isEmpty {
+                    VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                        Text("العادات المرتبطة (\(linkedHabits.count))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppColors.secondaryText)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(linkedHabits.enumerated()), id: \.element.id) { index, habit in
+                                HStack(spacing: 8) {
+                                    HabitCheckControl(habit: habit, done: habit.isCompleted())
+                                    Text(habit.name)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+
+                                if index < linkedHabits.count - 1 {
+                                    Divider()
+                                }
+                            }
+                        }
+                        .appGroupedContainer()
+                    }
+                }
+
+                if !extended.history.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("سجل النشاط")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppColors.secondaryText)
+                        ForEach(extended.history.prefix(4)) { event in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(tint.opacity(0.7))
+                                    .frame(width: 5, height: 5)
+                                Text(event.title)
+                                    .font(.caption2)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(event.date, format: .dateTime.day().month(.abbreviated).locale(AppLocale.arabic))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(AppColors.secondaryText)
+                            }
+                        }
+                    }
+                    .appCard(padding: 12)
+                }
+
                 NavigationLink {
                     GoalDetailView(goal: goal)
                 } label: {
@@ -948,6 +1489,7 @@ private struct GoalInspectorPane: View {
     }
 
     private func reload() {
+        newMilestoneTitle = ""
         extended = GoalRoutinePersistence.extendedData(for: goal.id)
     }
 
@@ -956,6 +1498,9 @@ private struct GoalInspectorPane: View {
             guard var t = ext.target else { return }
             t.currentValue = min(max(t.currentValue + delta, 0), t.targetValue)
             ext.target = t
+            if delta > 0 {
+                ext.history.insert(GoalHistoryEvent(title: "تحديث التقدم: \(Int(t.currentValue))/\(Int(t.targetValue))"), at: 0)
+            }
         }
         reload()
     }
@@ -971,388 +1516,9 @@ private struct GoalInspectorPane: View {
     }
 
     private func toggleMilestone(_ id: UUID) {
-        GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
-            guard let idx = ext.milestones.firstIndex(where: { $0.id == id }) else { return }
-            ext.milestones[idx].isCompleted.toggle()
-            ext.milestones[idx].completedAt = ext.milestones[idx].isCompleted ? .now : nil
-        }
+        _ = ActivityProgressEngine.toggleGoalMilestone(id, for: goal.id)
         reload()
     }
 }
 #endif
 
-// MARK: - Routines Workspace & Editor
-
-private struct RoutinesWorkspaceView: View {
-    @Environment(\.modelContext) private var context
-    let habits: [Habit]
-    @Binding var revision: UUID
-    let onCreate: () -> Void
-    let onEdit: (Routine) -> Void
-
-    private var todayKey: DayKey { DayKey.today(calendar: .gregorian()) }
-
-    private var storeState: GoalRoutineStoreState {
-        _ = revision
-        return GoalRoutinePersistence.load()
-    }
-
-    private var activeRoutines: [Routine] {
-        storeState.routines.filter { !$0.isTemplate }
-    }
-
-    private var userTemplates: [Routine] {
-        storeState.routines.filter(\.isTemplate)
-    }
-
-    var body: some View {
-        #if os(macOS)
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                if activeRoutines.isEmpty {
-                    emptyRoutinesCard
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: AppSpacing.md, alignment: .top)], spacing: AppSpacing.md) {
-                        ForEach(activeRoutines) { routine in
-                            routineCard(routine)
-                                .appCard(padding: 14)
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                    SectionHeader(title: "قوالب روتين جاهزة", systemImage: "wand.and.stars", tint: AppColors.electricIndigo)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: AppSpacing.sm)], spacing: AppSpacing.sm) {
-                        ForEach(RoutineEngine.builtInTemplates + userTemplates) { tpl in
-                            templateRow(tpl)
-                                .appCard(padding: 12)
-                        }
-                    }
-                }
-            }
-            .appScreenContent(maxWidth: .infinity)
-        }
-        #else
-        List {
-            if activeRoutines.isEmpty {
-                Section {
-                    emptyRoutinesCard
-                        .listRowBackground(AppColors.cardBackground)
-                }
-            } else {
-                ForEach(RoutineKind.allCases) { kind in
-                    let bucket = activeRoutines.filter { $0.kind == kind }
-                    if !bucket.isEmpty {
-                        Section {
-                            ForEach(bucket) { routine in
-                                routineCard(routine)
-                                    .listRowBackground(AppColors.cardBackground)
-                            }
-                        } header: {
-                            SectionHeader(title: "روتين \(kind.title)", systemImage: kind.systemImage, tint: AppColors.brightTeal, count: bucket.count)
-                        }
-                    }
-                }
-            }
-
-            Section {
-                ForEach(RoutineEngine.builtInTemplates + userTemplates) { tpl in
-                    templateRow(tpl)
-                        .listRowBackground(AppColors.cardBackground)
-                }
-            } header: {
-                SectionHeader(title: "قوالب روتين جاهزة", systemImage: "wand.and.stars", tint: AppColors.electricIndigo)
-            }
-        }
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(.compact)
-        .scrollContentBackground(.hidden)
-        #endif
-    }
-
-    private var emptyRoutinesCard: some View {
-        VStack(spacing: AppSpacing.sm) {
-            Image(systemName: "sunrise.fill")
-                .font(.title2)
-                .foregroundStyle(AppColors.luminousAmber)
-            Text("لا يوجد روتين مخصص بعد")
-                .font(.subheadline.weight(.semibold))
-            Text("أنشئ روتيناً صباحياً أو مسائياً أو اختر من القوالب الجاهزة.")
-                .font(.caption)
-                .foregroundStyle(AppColors.secondaryText)
-                .multilineTextAlignment(.center)
-            Button("إنشاء روتين", action: onCreate)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, AppSpacing.md)
-    }
-
-    private func templateRow(_ tpl: Routine) -> some View {
-        HStack(spacing: AppSpacing.sm) {
-            Image(systemName: tpl.kind.systemImage)
-                .foregroundStyle(AppColors.accent)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(tpl.title)
-                    .font(.subheadline.weight(.medium))
-                Text("\(tpl.steps.count) خطوات · \(tpl.totalDurationMinutes) دقيقة")
-                    .font(.caption2)
-                    .foregroundStyle(AppColors.secondaryText)
-            }
-            Spacer()
-            Button("استخدام") {
-                adoptTemplate(tpl)
-            }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-        }
-    }
-
-    private func routineCard(_ routine: Routine) -> some View {
-        let logKey = GoalRoutinePersistence.logKey(routineID: routine.id, day: todayKey)
-        let log = storeState.routineLogs[logKey] ?? RoutineDayLog()
-        let fraction = log.fraction(for: routine)
-        let isScheduledToday = routine.isScheduled(on: todayKey)
-
-        return VStack(alignment: .leading, spacing: AppSpacing.sm) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(routine.title)
-                        .font(.subheadline.weight(.bold))
-                    Text("\(routine.totalDurationMinutes) دقيقة · \(isScheduledToday ? "مجدول اليوم" : "يوم راحة")")
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-                Spacer()
-                Text("\(Int((fraction * 100).rounded()))٪")
-                    .font(.caption.monospacedDigit().weight(.bold))
-                    .foregroundStyle(log.isComplete(for: routine) ? AppColors.emerald : AppColors.accent)
-            }
-
-            ProgressBar(fraction: fraction, tint: log.isComplete(for: routine) ? AppColors.emerald : AppColors.accent, height: 5)
-
-            ForEach(routine.steps) { step in
-                let isDone = log.completedStepIDs.contains(step.id)
-                let isSkipped = log.skippedStepIDs.contains(step.id)
-
-                HStack(spacing: AppSpacing.sm) {
-                    Button {
-                        _ = RoutineEngine.toggleStep(step.id, in: routine, on: todayKey)
-                        if !isDone, let habitID = step.linkedHabitID,
-                           let linkedHabit = habits.first(where: { $0.id == habitID }),
-                           !linkedHabit.isCompleted(on: todayKey) {
-                            linkedHabit.toggle(on: todayKey, in: context)
-                            try? context.save()
-                        }
-                        revision = UUID()
-                    } label: {
-                        Image(systemName: isDone ? "checkmark.circle.fill" : (isSkipped ? "forward.circle.fill" : "circle"))
-                            .foregroundStyle(isDone ? AppColors.emerald : (isSkipped ? AppColors.luminousAmber : AppColors.secondaryText))
-                    }
-                    .buttonStyle(.plain)
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(step.title)
-                            .font(.caption.weight(.medium))
-                            .strikethrough(isDone || isSkipped)
-                            .foregroundStyle((isDone || isSkipped) ? AppColors.secondaryText : Color.primary)
-                        Text("\(step.durationMinutes) د")
-                            .font(.caption2)
-                            .foregroundStyle(AppColors.secondaryText)
-                    }
-
-                    Spacer()
-
-                    if !isDone {
-                        Button(isSkipped ? "تراجع" : "تخطي") {
-                            _ = RoutineEngine.skipStep(step.id, in: routine, on: todayKey)
-                            revision = UUID()
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.luminousAmber)
-                        .buttonStyle(.borderless)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-        .padding(.vertical, 4)
-        .contextMenu {
-            Button("تعديل", systemImage: "pencil") { onEdit(routine) }
-            Button("حفظ كقالب", systemImage: "square.on.square") {
-                RoutineEngine.saveAsTemplate(routine)
-                revision = UUID()
-            }
-            Button("حذف", systemImage: "trash", role: .destructive) {
-                deleteRoutine(routine)
-            }
-        }
-    }
-
-    private func adoptTemplate(_ tpl: Routine) {
-        var state = GoalRoutinePersistence.load()
-        var copy = tpl
-        copy.id = UUID()
-        copy.isTemplate = false
-        copy.createdAt = .now
-        state.routines.append(copy)
-        GoalRoutinePersistence.save(state)
-        revision = UUID()
-    }
-
-    private func deleteRoutine(_ routine: Routine) {
-        var state = GoalRoutinePersistence.load()
-        state.routines.removeAll { $0.id == routine.id }
-        GoalRoutinePersistence.save(state)
-        revision = UUID()
-    }
-}
-
-private struct RoutineEditorView: View {
-    @Environment(\.dismiss) private var dismiss
-
-    let routine: Routine?
-    let habits: [Habit]
-    let onSave: () -> Void
-
-    @State private var title: String
-    @State private var kind: RoutineKind
-    @State private var weekdays: Set<Int>
-    @State private var steps: [RoutineStep]
-    @State private var newStepTitle = ""
-    @State private var newStepDuration = 5
-    @State private var newStepHabitID: UUID? = nil
-
-    init(routine: Routine?, habits: [Habit], onSave: @escaping () -> Void) {
-        self.routine = routine
-        self.habits = habits
-        self.onSave = onSave
-        _title = State(initialValue: routine?.title ?? "")
-        _kind = State(initialValue: routine?.kind ?? .morning)
-        _weekdays = State(initialValue: Set(routine?.weekdays ?? Array(1...7)))
-        _steps = State(initialValue: routine?.steps ?? [])
-    }
-
-    private var canSave: Bool {
-        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !steps.isEmpty && !weekdays.isEmpty
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("الروتين") {
-                    TextField("مثال: روتين الصباح", text: $title)
-                    Picker("النوع", selection: $kind) {
-                        ForEach(RoutineKind.allCases) { item in
-                            Text(item.title).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                Section("الخطوات (\(steps.count))") {
-                    ForEach(steps) { step in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(step.title)
-                                    .font(.subheadline)
-                                Text("\(step.durationMinutes) دقيقة")
-                                    .font(.caption2)
-                                    .foregroundStyle(AppColors.secondaryText)
-                            }
-                            Spacer()
-                            if let hid = step.linkedHabitID, let h = habits.first(where: { $0.id == hid }) {
-                                Label(h.name, systemImage: h.icon)
-                                    .font(.caption2)
-                                    .foregroundStyle(h.color)
-                            }
-                        }
-                    }
-                    .onMove { from, to in
-                        steps.move(fromOffsets: from, toOffset: to)
-                    }
-                    .onDelete { offsets in
-                        steps.remove(atOffsets: offsets)
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        TextField("عنوان الخطوة الجديدة", text: $newStepTitle)
-                        Stepper("المدة: \(newStepDuration) دقيقة", value: $newStepDuration, in: 1...120)
-                        if !habits.isEmpty {
-                            Picker("ربط بعادة (Habit Stacking)", selection: $newStepHabitID) {
-                                Text("بدون ربط").tag(UUID?.none)
-                                ForEach(habits) { habit in
-                                    Text(habit.name).tag(UUID?.some(habit.id))
-                                }
-                            }
-                        }
-                        Button("إضافة الخطوة") {
-                            let clean = newStepTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            steps.append(RoutineStep(title: clean, durationMinutes: newStepDuration, linkedHabitID: newStepHabitID))
-                            newStepTitle = ""
-                            newStepDuration = 5
-                            newStepHabitID = nil
-                        }
-                        .disabled(newStepTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-
-                Section("التكرار الأسبوعي") {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: AppSpacing.sm)], spacing: AppSpacing.sm) {
-                        ForEach(Weekday.ordered(), id: \.self) { day in
-                            let selected = weekdays.contains(day)
-                            Button {
-                                if selected { weekdays.remove(day) } else { weekdays.insert(day) }
-                            } label: {
-                                Text(Weekday.shortName(day))
-                                    .font(.caption)
-                                    .foregroundStyle(selected ? .white : .primary)
-                                    .padding(.vertical, 6)
-                                    .frame(maxWidth: .infinity)
-                                    .background(selected ? AppColors.accent : AppColors.secondarySurface, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(routine == nil ? "روتين جديد" : "تعديل الروتين")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("إلغاء") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("حفظ") {
-                        saveRoutine()
-                        onSave()
-                        dismiss()
-                    }
-                    .fontWeight(.bold)
-                    .disabled(!canSave)
-                }
-            }
-        }
-    }
-
-    private func saveRoutine() {
-        var state = GoalRoutinePersistence.load()
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let existing = routine, let idx = state.routines.firstIndex(where: { $0.id == existing.id }) {
-            state.routines[idx].title = cleanTitle
-            state.routines[idx].kind = kind
-            state.routines[idx].weekdays = weekdays.sorted()
-            state.routines[idx].steps = steps
-        } else {
-            state.routines.append(Routine(title: cleanTitle, kind: kind, weekdays: weekdays.sorted(), steps: steps))
-        }
-        GoalRoutinePersistence.save(state)
-    }
-}

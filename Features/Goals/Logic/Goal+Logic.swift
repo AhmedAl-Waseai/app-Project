@@ -375,4 +375,43 @@ enum RoutineEngine {
         state.routines.append(copy)
         GoalRoutinePersistence.save(state, defaults: defaults)
     }
+
+    /// مزامنة ثنائية الاتجاه: عند إكمال أو إلغاء إكمال عادة، تُحدَّث خطوات الروتين المرتبطة بها في اليوم نفسه.
+    static func syncFromHabitCompletion(
+        habitID: UUID,
+        isCompleted: Bool,
+        on day: DayKey,
+        defaults: UserDefaults = .standard
+    ) {
+        var state = GoalRoutinePersistence.load(defaults: defaults)
+        var changed = false
+
+        for routine in state.routines where !routine.isTemplate && routine.isScheduled(on: day) {
+            let matchingSteps = routine.steps.filter { $0.linkedHabitID == habitID }
+            guard !matchingSteps.isEmpty else { continue }
+            let key = GoalRoutinePersistence.logKey(routineID: routine.id, day: day)
+            var log = state.routineLogs[key] ?? RoutineDayLog()
+
+            for step in matchingSteps {
+                if isCompleted {
+                    if !log.completedStepIDs.contains(step.id) {
+                        log.completedStepIDs.insert(step.id)
+                        log.skippedStepIDs.remove(step.id)
+                        changed = true
+                    }
+                } else {
+                    if log.completedStepIDs.contains(step.id) {
+                        log.completedStepIDs.remove(step.id)
+                        changed = true
+                    }
+                }
+            }
+            log.completedAt = log.isComplete(for: routine) ? .now : nil
+            state.routineLogs[key] = log
+        }
+
+        if changed {
+            GoalRoutinePersistence.save(state, defaults: defaults)
+        }
+    }
 }

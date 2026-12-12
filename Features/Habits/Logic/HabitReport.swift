@@ -149,9 +149,10 @@ extension Sequence where Element == Habit {
         groups: [ItemGroup] = [],
         weeks: Int = 12,
         now: Date = .now,
-        calendar: Calendar = .gregorian()
+        calendar: Calendar = .gregorian(),
+        defaults: UserDefaults = .standard
     ) -> HabitReport {
-        let habits = Array(self)
+        let habits = self.filter { !HabitManagementPersistence.isArchived($0.id, defaults: defaults) }
         let today = DayKey(date: now, calendar: calendar)
 
         let todayProgress = habits.dailyProgress(on: today)

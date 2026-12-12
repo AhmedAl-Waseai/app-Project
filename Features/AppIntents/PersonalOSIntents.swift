@@ -16,8 +16,6 @@ struct AddTaskIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Keep the persistent container and ModelContext entirely on MainActor.
-        // Neither SwiftData object crosses the actor boundary.
         let taskTitle = title
         let dialog = await MainActor.run { () -> String in
             let openResult = AppModelContainer.open()
@@ -27,9 +25,7 @@ struct AddTaskIntent: AppIntent {
 
             do {
                 let context = ModelContext(container)
-                let task = DailyTask(title: taskTitle)
-                context.insert(task)
-                try context.save()
+                _ = try Self.createTask(title: taskTitle, in: context)
                 return "أضفت «\(taskTitle)» إلى مهام اليوم."
             } catch {
                 return "تعذّرت إضافة المهمة: \(error.localizedDescription)"
@@ -38,9 +34,19 @@ struct AddTaskIntent: AppIntent {
 
         return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
+
+    @MainActor
+    @discardableResult
+    static func createTask(title: String, in context: ModelContext) throws -> DailyTask {
+        let task = DailyTask(title: title)
+        context.insert(task)
+        try context.save()
+        WidgetSync.refresh(in: context)
+        return task
+    }
 }
 
-/// تعليم عادة كمنجزة اليوم عبر Siri.
+/// تعليم عادة كمنجزة اليوم عبر Siri عبر المحرك الموحد.
 struct CompleteHabitIntent: AppIntent {
     static var title: LocalizedStringResource = "إنجاز عادة"
     static var description = IntentDescription("علّم عادة كمنجزة اليوم في Personal OS.")
@@ -54,7 +60,6 @@ struct CompleteHabitIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Keep all SwiftData access on MainActor; return only a Sendable String.
         let requestedHabitName = habitName
         let dialog = await MainActor.run { () -> String in
             let openResult = AppModelContainer.open()
@@ -74,8 +79,9 @@ struct CompleteHabitIntent: AppIntent {
                 }
 
                 if !habit.isCompleted() {
-                    habit.toggle(in: context)
+                    _ = ActivityProgressEngine.markHabitCompleted(habit, source: "siriIntent", in: context)
                     try context.save()
+                    WidgetSync.refresh(in: context)
                     return "أنجزت «\(habit.name)». أحسنت!"
                 }
 
@@ -85,6 +91,100 @@ struct CompleteHabitIntent: AppIntent {
             }
         }
 
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+}
+
+/// إكمال مهمة يومية عبر Siri والاختصارات (المرحلة 10).
+struct CompleteTaskIntent: AppIntent {
+    static var title: LocalizedStringResource = "إكمال مهمة"
+    static var description = IntentDescription("علّم مهمة يومية كمكتملة عبر محرك النشاط الموحد.")
+    static var openAppWhenRun = false
+
+    @Parameter(title: "اسم المهمة")
+    var taskTitle: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("أكمل مهمة \(\.$taskTitle)")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let queryTitle = taskTitle
+        let dialog = await MainActor.run { () -> String in
+            let openResult = AppModelContainer.open()
+            guard let container = openResult.container else {
+                return "تعذّر فتح بيانات Personal OS."
+            }
+
+            do {
+                let context = ModelContext(container)
+                let tasks = try context.fetch(FetchDescriptor<DailyTask>())
+                let query = queryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                guard let task = tasks.first(where: { !$0.isDone && $0.title.localizedStandardContains(query) }) else {
+                    return "لم أجد مهمة غير مكتملة باسم «\(queryTitle)»."
+                }
+
+                _ = ActivityProgressEngine.toggleTask(task, in: context)
+                try context.save()
+                WidgetSync.refresh(in: context)
+                return "أكملت مهمة «\(task.title)»."
+            } catch {
+                return "تعذّر إكمال المهمة: \(error.localizedDescription)"
+            }
+        }
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+}
+
+/// تسجيل جلسة تركيز عبر Siri والاختصارات (المرحلة 10).
+struct LogFocusSessionIntent: AppIntent {
+    static var title: LocalizedStringResource = "تسجيل جلسة تركيز"
+    static var description = IntentDescription("سجّل جلسة تركيز في مركز الرفاهية والتركيز.")
+    static var openAppWhenRun = false
+
+    @Parameter(title: "عنوان الجلسة", default: "جلسة تركيز")
+    var sessionTitle: String
+
+    @Parameter(title: "المدة بالدقائق", default: 25)
+    var minutes: Int
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("سجّل جلسة تركيز \(\.$sessionTitle) لمدة \(\.$minutes) دقيقة")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let titleCopy = sessionTitle
+        let mins = max(1, minutes)
+        let (record, _) = await MainActor.run {
+            ActivityProgressEngine.recordFocusSession(
+                title: titleCopy,
+                durationMinutes: mins
+            )
+        }
+        return .result(dialog: IntentDialog(stringLiteral: "تم تسجيل «\(record.title)» لمدة \(record.durationMinutes) دقيقة."))
+    }
+}
+
+/// استعراض ملخص اليوم عبر Siri (المرحلة 10).
+struct TodaySummaryIntent: AppIntent {
+    static var title: LocalizedStringResource = "ملخص اليوم"
+    static var description = IntentDescription("اعرض ملخص العادات والمهام المنجزة اليوم.")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let dialog = await MainActor.run { () -> String in
+            let openResult = AppModelContainer.open()
+            guard let container = openResult.container else {
+                return "تعذّر فتح بيانات Personal OS."
+            }
+            let context = ModelContext(container)
+            let habits = (try? context.fetch(FetchDescriptor<Habit>())) ?? []
+            let tasks = (try? context.fetch(FetchDescriptor<DailyTask>())) ?? []
+            let hProg = habits.dailyProgress()
+            let tProg = tasks.progress()
+            return "اليوم أنجزت \(tProg.done) من \(tProg.total) مهام، و\(hProg.done) من \(hProg.total) عادات."
+        }
         return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 }
@@ -109,6 +209,34 @@ struct PersonalOSShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "إنجاز عادة",
             systemImageName: "checkmark.circle"
+        )
+
+        AppShortcut(
+            intent: CompleteTaskIntent(),
+            phrases: [
+                "أكمل مهمة في \(.applicationName)",
+                "أنهِ مهمة في \(.applicationName)"
+            ],
+            shortTitle: "إكمال مهمة",
+            systemImageName: "checkmark.square"
+        )
+
+        AppShortcut(
+            intent: LogFocusSessionIntent(),
+            phrases: [
+                "سجّل جلسة تركيز في \(.applicationName)"
+            ],
+            shortTitle: "جلسة تركيز",
+            systemImageName: "timer"
+        )
+
+        AppShortcut(
+            intent: TodaySummaryIntent(),
+            phrases: [
+                "ملخص اليوم في \(.applicationName)"
+            ],
+            shortTitle: "ملخص اليوم",
+            systemImageName: "chart.bar.fill"
         )
     }
 }

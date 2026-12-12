@@ -127,7 +127,8 @@ struct TodayFocusCard: View {
             Spacer(minLength: 0)
 
             CompletionButton(isDone: habit.isCompleted(), tint: habit.color) {
-                withAnimation(.snappy) { habit.toggle(in: context) }
+                withAnimation(.snappy) { _ = ActivityProgressEngine.toggleHabit(habit, source: "todayFocusCard", in: context) }
+                try? context.save()
                 Task { await HabitReminder.refresh(habit: habit) }
             }
         }

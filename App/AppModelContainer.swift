@@ -12,7 +12,7 @@ enum AppModelContainer {
     }
 
     static func open() -> OpenResult {
-        let schema = Schema(versionedSchema: AppSchemaV6.self)
+        let schema = Schema(versionedSchema: AppSchemaV10.self)
         let configuration = ModelConfiguration(
             schema: schema,
             isStoredInMemoryOnly: false,
@@ -37,7 +37,7 @@ enum AppModelContainer {
     /// In-memory containers are intentionally limited to previews and tests.
     static func make(inMemory: Bool = false) -> ModelContainer {
         if inMemory {
-            let schema = Schema(versionedSchema: AppSchemaV6.self)
+            let schema = Schema(versionedSchema: AppSchemaV10.self)
             let configuration = ModelConfiguration(
                 schema: schema,
                 isStoredInMemoryOnly: true,

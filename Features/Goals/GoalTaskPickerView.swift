@@ -13,6 +13,7 @@ struct GoalTaskPickerView: View {
     @Query(sort: \Goal.createdAt) private var goals: [Goal]
 
     @State private var pendingTransfer: TaskTransfer?
+    @State private var showCompletedTasks = false
 
     private struct TaskTransfer: Identifiable {
         let id = UUID()
@@ -30,7 +31,7 @@ struct GoalTaskPickerView: View {
     }
 
     private var availableTasks: [DailyTask] {
-        tasks.filter { !linkedTaskIDs.contains($0.id) }
+        tasks.filter { !linkedTaskIDs.contains($0.id) && (showCompletedTasks || !$0.isDone) }
     }
 
     var body: some View {
@@ -93,18 +94,20 @@ struct GoalTaskPickerView: View {
                 }
             }
 
-            if !availableTasks.isEmpty {
-                Section {
-                    ForEach(availableTasks) { task in
-                        taskRow(task, isLinked: false)
-                    }
-                } header: {
-                    SectionHeader(
-                        title: "متاحة للربط",
-                        systemImage: "plus.circle",
-                        count: availableTasks.count
-                    )
+            Section {
+                Toggle("إظهار المهام المنجزة", isOn: $showCompletedTasks.animation(.snappy))
+                    .font(.caption)
+                    .appListRow()
+
+                ForEach(availableTasks) { task in
+                    taskRow(task, isLinked: false)
                 }
+            } header: {
+                SectionHeader(
+                    title: "متاحة للربط",
+                    systemImage: "plus.circle",
+                    count: availableTasks.count
+                )
             }
         }
         .listStyle(.plain)

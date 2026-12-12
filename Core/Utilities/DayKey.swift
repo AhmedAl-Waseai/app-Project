@@ -101,6 +101,14 @@ nonisolated struct DayKey: Hashable, Comparable, Codable, CustomStringConvertibl
         return Self.utcGregorian.dateComponents([.day], from: start, to: end).day ?? 0
     }
 
+    /// يُنشئ تسلسلاً متصلاً من الأيام المنطقية من `start` إلى `end` (شاملاً الطرفين).
+    static func sequence(from start: DayKey, to end: DayKey) -> [DayKey] {
+        guard start <= end else { return [] }
+        let span = start.distance(to: end)
+        guard span >= 0 else { return [] }
+        return (0...span).map { start.adding(days: $0) }
+    }
+
     static func today(now: Date = .now, calendar: Calendar = .gregorian()) -> DayKey {
         DayKey(date: now, timeZone: calendar.timeZone)
     }

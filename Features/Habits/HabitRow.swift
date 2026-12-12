@@ -9,7 +9,13 @@ struct HabitRow: View {
     var isSelected: Bool = false
 
     @Environment(\.modelContext) private var context
+    @Environment(AppTheme.self) private var theme
     @State private var showsTimer = false
+    @State private var showsBookUpdater = false
+    @State private var showsPDFReader = false
+    @State private var showsSOS = false
+    @State private var showsDetailReport = false
+    @State private var showsAdhkar = false
 
     var body: some View {
         let done = habit.isCompleted(on: day)
@@ -17,6 +23,10 @@ struct HabitRow: View {
         let isViewingToday = day == DayKey.today(calendar: .gregorian())
         let atRisk = isViewingToday && isToday && !done && habit.isAtRisk()
         let paused = habit.isPaused(on: day)
+        let smartProfile = HabitSmartPersistence.profile(for: habit.id)
+        let habitKind = HabitProgressService.kind(for: habit.id, in: context)
+        let isRecoveryHabit = smartProfile.executionMode == .recovery || habitKind == .negative
+        let isAdhkarHabit = smartProfile.executionMode == .adhkar || AdhkarPeriod.isAdhkarHabit(name: habit.name)
 
         HStack(spacing: AppSpacing.sm) {
             if isToday {
@@ -115,7 +125,61 @@ struct HabitRow: View {
 
             Spacer(minLength: 0)
 
-            if isToday, isViewingToday, !done, durationConfig != nil {
+            if isToday, isViewingToday, isAdhkarHabit {
+                Button {
+                    showsAdhkar = true
+                } label: {
+                    Label("الأذكار", systemImage: "moon.stars.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AppColors.emerald)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(AppColors.emerald.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("فتح قائمة الأذكار لعادة \(habit.name)")
+            } else if isToday, isViewingToday, isRecoveryHabit {
+                Button {
+                    showsSOS = true
+                } label: {
+                    Label("طوارئ", systemImage: "shield.lefthalf.filled")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AppColors.emberCoral)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(AppColors.emberCoral.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("درع التعافي والطوارئ لعادة \(habit.name)")
+            } else if isToday, isViewingToday, smartProfile.executionMode == .bookPages {
+                HStack(spacing: 4) {
+                    if smartProfile.bookConfig.hasPDF && PDFBookStorage.exists(fileName: smartProfile.bookConfig.pdfFileName) {
+                        Button {
+                            showsPDFReader = true
+                        } label: {
+                            Label("اقرأ PDF", systemImage: "doc.richtext")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(habit.color)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(habit.color.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        showsBookUpdater = true
+                    } label: {
+                        Text("ص \(smartProfile.bookConfig.currentPage)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(habit.color)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(habit.color.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if isToday, isViewingToday, !done, (durationConfig != nil || smartProfile.useOptionalFocusTimer) {
                 Button {
                     showsTimer = true
                 } label: {
@@ -130,23 +194,70 @@ struct HabitRow: View {
                 .accessibilityLabel("بدء مؤقت \(habit.name)")
             }
 
-            Image(systemName: habit.icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(done && isToday ? .white : habit.color)
-                .frame(width: 24, height: 24)
-                .background(
-                    done && isToday ? habit.color : habit.color.opacity(0.12),
-                    in: Circle()
-                )
+            if theme.visualTheme != .classic && !(done && isToday) {
+                GlassIcon(symbol: habit.icon, tint: habit.color, size: 28)
+            } else {
+                Image(systemName: habit.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(done && isToday ? .white : habit.color)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        done && isToday ? habit.color : habit.color.opacity(0.12),
+                        in: Circle()
+                    )
+            }
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
         .listRowBackground(rowBackground(done: isToday && done))
         .sensoryFeedback(.selection, trigger: done)
-        .sheet(isPresented: $showsTimer) {
-            if let cfg = durationConfig {
-                FocusTimerView(habit: habit, targetMinutes: cfg.targetCount)
+        .contextMenu {
+            if isAdhkarHabit {
+                Button("فتح قائمة الأذكار", systemImage: "moon.stars.fill") {
+                    showsAdhkar = true
+                }
             }
+            Button("تقرير العادة التفصيلي", systemImage: "chart.bar.doc.horizontal") {
+                showsDetailReport = true
+            }
+            if smartProfile.executionMode == .bookPages {
+                Button("تحديث صفحة القراءة", systemImage: "book.pages") {
+                    showsBookUpdater = true
+                }
+                if smartProfile.bookConfig.hasPDF && PDFBookStorage.exists(fileName: smartProfile.bookConfig.pdfFileName) {
+                    Button("فتح الكتاب PDF", systemImage: "doc.richtext") {
+                        showsPDFReader = true
+                    }
+                }
+            }
+            if isRecoveryHabit {
+                Button("درع التعافي والطوارئ (SOS)", systemImage: "shield.lefthalf.filled") {
+                    showsSOS = true
+                }
+            }
+        }
+        .sheet(isPresented: $showsTimer) {
+            let mins = durationConfig?.targetCount ?? max(smartProfile.focusTargetMinutes, 10)
+            FocusTimerView(habit: habit, targetMinutes: mins)
+        }
+        .sheet(isPresented: $showsBookUpdater) {
+            BookProgressUpdateSheet(habit: habit)
+        }
+        .sheet(isPresented: $showsPDFReader) {
+            PDFBookReaderView(habit: habit)
+        }
+        .sheet(isPresented: $showsSOS) {
+            BadHabitSOSView(habit: habit)
+        }
+        .sheet(isPresented: $showsDetailReport) {
+            PerHabitDetailReportView(habit: habit)
+        }
+        .sheet(isPresented: $showsAdhkar) {
+            AdhkarView(
+                initialPeriod: AdhkarPeriod.matchingHabitName(habit.name),
+                linkedHabit: habit,
+                linkedDay: day
+            )
         }
     }
 
@@ -204,7 +315,7 @@ struct HabitRow: View {
 
     private func repair(_ day: DayKey) {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.75)) {
-            habit.toggle(on: day, in: context)
+            _ = ActivityProgressEngine.toggleHabit(habit, on: day, source: "repair", in: context)
         }
         try? context.save()
         Task { await HabitReminder.refresh(habit: habit) }

@@ -1,26 +1,6 @@
 import SwiftUI
 import SwiftData
 
-/// عنصر داخل بطاقة «أولويات اليوم»: مهمة أو عادة معلّمة صراحةً.
-private enum DashboardPriorityItem: Identifiable {
-    case task(DailyTask)
-    case habit(Habit)
-
-    var id: UUID {
-        switch self {
-        case .task(let task): task.id
-        case .habit(let habit): habit.id
-        }
-    }
-
-    var isDone: Bool {
-        switch self {
-        case .task(let task): task.isDone
-        case .habit(let habit): habit.isCompleted()
-        }
-    }
-}
-
 private enum DashboardSheet: Identifiable {
     case habit
     case task
@@ -28,6 +8,9 @@ private enum DashboardSheet: Identifiable {
     case financeExpense
     case sleep
     case newGoal
+    case planner(PlannerDisplayMode, DayKey)
+    case focusTimer(Habit)
+    case adhkar(Habit)
 
     var id: String {
         switch self {
@@ -37,8 +20,34 @@ private enum DashboardSheet: Identifiable {
         case .financeExpense: "financeExpense"
         case .sleep: "sleep"
         case .newGoal: "newGoal"
+        case .planner(let mode, let day): "planner-\(mode.rawValue)-\(day.rawValue)"
+        case .focusTimer(let habit): "focusTimer-\(habit.id.uuidString)"
+        case .adhkar(let habit): "adhkar-\(habit.id.uuidString)"
         }
     }
+}
+
+private enum DashboardInspectorSelection: Equatable {
+    case priority(DashboardPriorityItemModel)
+    case recommendation(UnifiedRecommendation)
+    case task(DailyTask)
+    case habit(Habit)
+
+    static func == (lhs: DashboardInspectorSelection, rhs: DashboardInspectorSelection) -> Bool {
+        switch (lhs, rhs) {
+        case (.priority(let a), .priority(let b)): return a == b
+        case (.recommendation(let a), .recommendation(let b)): return a == b
+        case (.task(let a), .task(let b)): return a.id == b.id && a.isDone == b.isDone
+        case (.habit(let a), .habit(let b)): return a.id == b.id && a.logs.count == b.logs.count
+        default: return false
+        }
+    }
+}
+
+private struct PendingRecommendationConfirmation: Identifiable {
+    var id: String { recommendation.id }
+    let recommendation: UnifiedRecommendation
+    let descriptor: RecommendationActionDescriptor
 }
 
 struct DashboardView: View {
@@ -47,7 +56,6 @@ struct DashboardView: View {
     @Environment(AppShell.self) private var shell
     @Environment(AppTheme.self) private var theme
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @Query(sort: \Habit.createdAt) private var habits: [Habit]
     @Query(sort: \DailyTask.day) private var tasks: [DailyTask]
@@ -61,284 +69,51 @@ struct DashboardView: View {
     @Query private var financeAccounts: [FinanceAccount]
 
     @AppStorage(AppSettingsKeys.busyDayKey) private var busyDayKey: String = ""
+    @AppStorage(AppSettingsKeys.weeklyReviewDismissedWeek) private var weeklyReviewDismissedWeek: String = ""
     @AppStorage(AppSettingsKeys.financeIncomePattern) private var financePatternRaw = IncomePattern.variableDaily.rawValue
     @AppStorage(AppSettingsKeys.gamificationEnabled) private var gamificationEnabled = true
     @AppStorage(AppSettingsKeys.virtualGardenEnabled) private var virtualGardenEnabled = true
+    @AppStorage(AppSettingsKeys.userDisplayName) private var userDisplayName = ""
     @AppStorage(DailyPriorityStore.storageKey) private var priorityData: Data = Data()
+    @AppStorage(AppSettingsKeys.quietHoursEnabled) private var quietHoursEnabled = false
+    @AppStorage(AppSettingsKeys.quietStartMinutes) private var quietStartMinutes = 22 * 60
+    @AppStorage(AppSettingsKeys.financePrivacyLockEnabled) private var financePrivacyLockEnabled = false
+    @AppStorage(AppSettingsKeys.financeHideAmounts) private var financeHideAmounts = false
+    @AppStorage(AppSettingsKeys.pinnedMainGoalID) private var pinnedMainGoalIDRaw = ""
+    @State private var eveningReviewVersion = 0
+
+    @State private var presentationStore = IntelligencePresentationStore()
+    @State private var snapshot: DashboardSnapshot?
+    @State private var dismissalVersion = 0
     @State private var sheet: DashboardSheet?
+    @State private var newItemIsPriority = false
     @State private var showsRewardsCenter = false
+    @State private var financeUndoNotice: FinanceUndoNotice?
+    @State private var inspectorSelection: DashboardInspectorSelection?
+    @State private var pendingRecommendationConfirmation: PendingRecommendationConfirmation?
+    @State private var recommendationUndoToken: RecommendationUndoToken?
+    @State private var recommendationActionVersion = 0
+
+    // حالة التنفيذ اليومي المستعادة
+    @State private var showsQuickAddTask = false
     @State private var quickTaskTitle = ""
-    @State private var showsQuickAdd = false
     @State private var expandsDoneTasks = false
     @State private var expandsDoneHabits = false
-    @State private var newItemIsPriority = false
-    @FocusState private var quickAddFocused: Bool
 
-    private var isEmpty: Bool { habits.isEmpty && tasks.isEmpty && goals.isEmpty }
-    private var todayKey: String { DayKey.today(calendar: .gregorian()).rawValue }
-    private var isBusyDay: Bool { busyDayKey == todayKey }
+    private var isEnglish: Bool { AppLanguage.current() == .english }
+    private var today: DayKey { DayKey.today(calendar: .gregorian()) }
+    private var todayKey: String { today.rawValue }
 
-    private var busyBinding: Binding<Bool> {
-        Binding(
-            get: { isBusyDay },
-            set: { busyDayKey = $0 ? todayKey : "" }
-        )
-    }
-
-    private var scheduledHabits: [Habit] {
-        let today = habits.filter { $0.isScheduled() }
-        return today.filter { !$0.isCompleted() } + today.filter { $0.isCompleted() }
-    }
-
-    private var overdueTasks: [DailyTask] {
-        tasks.filter { $0.isOverdue() }.sorted { $0.day < $1.day }
-    }
-
-    private var todayTasks: [DailyTask] {
-        let due = tasks.filter { $0.isDue() }
-        return due.filter { !$0.isDone } + due.filter { $0.isDone }
-    }
-
-    private var focusTasks: [DailyTask] { overdueTasks + todayTasks }
-
-    private var upcomingTasks: [DailyTask] {
-        tasks.filter { $0.isUpcoming() }.sorted { $0.day < $1.day }
-    }
-
-    private var activeGoals: [Goal] {
-        goals
-            .filter { !$0.isCompleted }
-            .sorted { lhs, rhs in
-                switch (lhs.targetDate, rhs.targetDate) {
-                case let (left?, right?):
-                    if left != right { return left < right }
-                case (_?, nil):
-                    return true
-                case (nil, _?):
-                    return false
-                default:
-                    break
-                }
-                return lhs.createdAt < rhs.createdAt
-            }
-    }
-
-    private var nearestGoal: Goal? { activeGoals.first }
-    private var rewardSummary: RewardSummary { RewardEngine.evaluate(habits: habits, tasks: tasks, goals: goals) }
-    private var bestCurrentStreak: Int { habits.map { $0.currentStreak() }.max() ?? 0 }
-
-    private var last7DaySummaries: [TodayHeroCard.DaySummary] {
-        let today = DayKey.today(calendar: .gregorian())
-        return (0..<7).reversed().map { offset in
-            let day = today.adding(days: -offset)
-            let p = habits.dailyProgress(on: day)
-            return TodayHeroCard.DaySummary(day: day, done: p.done, total: p.total)
-        }
-    }
-
-    var body: some View {
-        Group {
-            if isEmpty {
-                #if os(iOS)
-                ScrollView {
-                    iPhoneEmptyCanvas
-                        .appScreenContent(maxWidth: 720)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .dashboardTopInset()
-                #else
-                ScrollView {
-                    VStack(alignment: .leading, spacing: AppSpacing.md) {
-                        TodayHeroCard(
-                            habitProgress: habits.dailyProgress(),
-                            taskProgress: tasks.progress()
-                        )
-                        getStartedCard
-                    }
-                    .appScreenContent(maxWidth: 720)
-                }
-                #endif
-            } else {
-                #if os(macOS)
-                GeometryReader { geo in
-                    let sizeClass = MacWorkspaceSizeClass(width: geo.size.width)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: AppSpacing.md) {
-                            macOSTelemetryStrip(sizeClass: sizeClass)
-                            macOSAdaptiveWorkspace(sizeClass: sizeClass)
-                        }
-                        .appScreenContent(maxWidth: .infinity)
-                    }
-                }
-                #else
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        iPhoneCockpit
-                            .appScreenContent(maxWidth: 720)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .dashboardTopInset()
-                    .onChange(of: showsQuickAdd) { _, isShowing in
-                        guard isShowing else { return }
-                        withAnimation(.snappy) {
-                            proxy.scrollTo("dashboardQuickAdd", anchor: .center)
-                        }
-                    }
-                }
-                #endif
-            }
-        }
-        .appScreenBackground()
-        .appNativeNavigation(AppSection.dashboard.title, displayMode: .large)
-        .dashboardChrome(island: topIsland)
-        .onReceive(NotificationCenter.default.publisher(for: .dashboardQuickTaskRequested)) { _ in
-            handleQuickTaskRequest()
-        }
-        .toolbar {
-            #if os(macOS)
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Button("مهمة جديدة", systemImage: "checklist") { sheet = .task }
-                    Button("عادة جديدة", systemImage: "repeat") { sheet = .habit }
-                    Button("هدف جديد", systemImage: "target") { sheet = .newGoal }
-                } label: {
-                    Label("إضافة", systemImage: "plus")
-                }
-            }
-            #endif
-        }
-        .sheet(item: $sheet, onDismiss: { newItemIsPriority = false }) { sheet in
-            Group {
-                switch sheet {
-                case .habit: AddEditHabitView(defaultsToPriority: newItemIsPriority)
-                case .task: AddEditTaskView(defaultsToPriority: newItemIsPriority)
-                case .financeIncome: FinanceTransactionEditorView(initialType: .income)
-                case .financeExpense: FinanceTransactionEditorView(initialType: .expense)
-                case .sleep: SleepLogEditorView()
-                case .newGoal: GoalEditorView()
-                }
-            }
-            .appSheetPresentation()
-        }
-        .sheet(isPresented: $showsRewardsCenter) {
-            RewardsCenterView(summary: rewardSummary)
-                .appSheetPresentation()
-        }
-    }
-
-    @ViewBuilder
-    private var topIsland: some View {
-        #if os(iOS)
-        iPhoneTopIsland
-        #else
-        EmptyView()
-        #endif
-    }
-
-    private func handleQuickTaskRequest() {
-        if isEmpty {
-            sheet = .task
-            return
-        }
-        #if os(iOS)
-        startIPhoneQuickAdd()
-        #else
-        sheet = .task
-        #endif
-    }
-
-    // MARK: - iPhone Daily Command Center
-
-    #if os(iOS)
-
-    // MARK: Derived day state
-
-    private var pendingTaskCount: Int { focusTasks.filter { !$0.isDone }.count }
-    private var pendingHabitCount: Int { scheduledHabits.filter { !$0.isCompleted() }.count }
-
-    private var taskPriorityByID: [UUID: TaskPriority] {
-        Dictionary(
-            taskMetas.map { ($0.taskID, $0.priority) },
-            uniquingKeysWith: { first, _ in first }
-        )
-    }
-
-    /// ترتيب الأولويات: غير المنجز أولاً، ثم الأولوية الصريحة، ثم المتأخر، ثم الأقدم.
-    private var prioritizedFocusTasks: [DailyTask] {
-        focusTasks.sorted { lhs, rhs in
-            if lhs.isDone != rhs.isDone { return !lhs.isDone }
-            let leftPriority = taskPriorityByID[lhs.id]?.rawValue ?? 0
-            let rightPriority = taskPriorityByID[rhs.id]?.rawValue ?? 0
-            if leftPriority != rightPriority { return leftPriority > rightPriority }
-            if lhs.isOverdue() != rhs.isOverdue() { return lhs.isOverdue() }
-            if lhs.day != rhs.day { return lhs.day < rhs.day }
-            return lhs.createdAt < rhs.createdAt
-        }
-    }
-
-    private var priorityPins: DailyPriorityStore.Pins { DailyPriorityStore.decode(priorityData) }
-
-    /// أولويات اليوم = مهام وعادات وُسمت صراحةً من نماذج الإضافة.
-    /// غير المنجز أولاً، ثم المهام حسب أهليتها، ثم العادات حسب وقت تذكيرها.
-    private var priorityItems: [DashboardPriorityItem] {
-        let pins = priorityPins
-        let pinnedTasks = prioritizedFocusTasks.filter { pins.taskIDs.contains($0.id) }
-        let pinnedHabits = scheduledHabits
-            .filter { pins.habitIDs.contains($0.id) }
-            .sorted { lhs, rhs in
-                let left = lhs.reminderMinutes ?? Int.max
-                let right = rhs.reminderMinutes ?? Int.max
-                if left != right { return left < right }
-                return lhs.createdAt < rhs.createdAt
-            }
-
-        let pending =
-            pinnedTasks.filter { !$0.isDone }.map(DashboardPriorityItem.task)
-            + pinnedHabits.filter { !$0.isCompleted() }.map(DashboardPriorityItem.habit)
-        let done =
-            pinnedTasks.filter(\.isDone).map(DashboardPriorityItem.task)
-            + pinnedHabits.filter { $0.isCompleted() }.map(DashboardPriorityItem.habit)
-        return pending + done
-    }
-
-    private var pendingPriorityCount: Int {
-        priorityItems.filter { !$0.isDone }.count
-    }
-
-    private var combinedProgress: DailyProgress {
-        let habitProgress = habits.dailyProgress()
-        let taskProgress = tasks.progress()
-        return DailyProgress(
-            done: habitProgress.done + taskProgress.done,
-            total: habitProgress.total + taskProgress.total
-        )
-    }
-
-    private var last7CombinedSummaries: [TodayHeroCard.DaySummary] {
-        let today = DayKey.today(calendar: .gregorian())
-        return (0..<7).reversed().map { offset in
-            let day = today.adding(days: -offset)
-            let habitProgress = habits.dailyProgress(on: day)
-            let date = day.date()
-            let dayTasks = tasks.filter { $0.isDue(on: date) }
-            return TodayHeroCard.DaySummary(
-                day: day,
-                done: habitProgress.done + dayTasks.filter(\.isDone).count,
-                total: habitProgress.total + dayTasks.count
-            )
-        }
-    }
-
-    private var weeklyCompletionPercent: Int {
-        let summaries = last7CombinedSummaries
-        let done = summaries.reduce(0) { $0 + $1.done }
-        let total = summaries.reduce(0) { $0 + $1.total }
-        guard total > 0 else { return 0 }
-        return Int((Double(done) / Double(total) * 100).rounded())
-    }
-
-    private var iPhoneGreeting: String {
+    private var greeting: String {
         let hour = Calendar.current.component(.hour, from: .now)
+        if isEnglish {
+            switch hour {
+            case 5..<12: return "Good morning"
+            case 12..<17: return "Good afternoon"
+            case 17..<22: return "Good evening"
+            default: return "Quiet night"
+            }
+        }
         switch hour {
         case 5..<12: return "صباح الخير"
         case 12..<17: return "نهارك سعيد"
@@ -347,2362 +122,1021 @@ struct DashboardView: View {
         }
     }
 
-    private var executionSummary: String {
-        if pendingTaskCount == 0 && pendingHabitCount == 0 {
-            return focusTasks.isEmpty && scheduledHabits.isEmpty
-                ? "لا مهام أو عادات لهذا اليوم"
-                : "كل التزامات اليوم مكتملة"
-        }
-        return "المهام \(pendingTaskCount) · العادات \(pendingHabitCount)"
+    private var bestCurrentStreak: Int {
+        habits.map { $0.currentStreak() }.max() ?? 0
     }
 
-    // MARK: Composition
+    private var rewardSummary: RewardSummary {
+        RewardEngine.evaluate(habits: habits, tasks: tasks, goals: goals)
+    }
 
-    private var iPhoneCockpit: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ForEach(theme.visibleDashboardCards) { card in
-                iPhoneDashboardCard(card)
+    private var priorityPins: DailyPriorityStore.Pins {
+        DailyPriorityStore.decode(priorityData)
+    }
+
+    private var taskPriorityByID: [UUID: TaskPriority] {
+        Dictionary(
+            taskMetas.map { ($0.taskID, $0.priority) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private var linkedGoalByTaskID: [UUID: String] {
+        var map: [UUID: String] = [:]
+        for task in tasks {
+            if let goal = GoalLinkService.goal(for: task, goals: goals, links: goalLinks) {
+                map[task.id] = goal.title
             }
         }
+        return map
     }
 
-    @ViewBuilder
-    private func iPhoneDashboardCard(_ card: DashboardCardID) -> some View {
-        switch card {
-        case .dayDeck:
-            iPhoneDayDeck
-        case .priorities:
-            iPhonePrioritiesDeck
-        case .execution:
-            iPhoneExecutionSurface
-        case .finance:
-            DashboardFinanceSummaryCard(
-                transactions: financeTransactions,
-                categories: financeCategories,
-                accounts: financeAccounts,
-                incomePatternRaw: financePatternRaw,
-                onOpenFinance: { router.select(.finance) },
-                onAddIncome: { sheet = .financeIncome },
-                onAddExpense: { sheet = .financeExpense }
-            )
-        case .goalRunway:
-            iPhoneGoalRunway
-        case .insights:
-            iPhoneInsightGrid
-        case .sleep:
-            DashboardSleepSummaryCard(
-                logs: sleepLogs,
-                schedules: sleepSchedules,
-                onOpenSleep: { router.select(.sleep) },
-                onLogSleep: { sheet = .sleep }
-            )
-        }
+    private var focusTasks: [DailyTask] {
+        let todayDate = today.date(in: Calendar.gregorian().timeZone)
+        let overdue = tasks.filter { $0.isOverdue(asOf: todayDate) }.sorted { $0.day < $1.day }
+        let due = tasks.filter { $0.isDue(on: todayDate) }
+        let sortedDue = due.filter { !$0.isDone } + due.filter { $0.isDone }
+        return overdue + sortedDue
     }
 
-    /// Starting canvas shown only before the first habit, task, or goal exists.
-    private var iPhoneEmptyCanvas: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            iPhoneDayDeck
-            iPhoneLaunchpad
-            iPhoneHowItWorks
-        }
+    private var scheduledHabits: [Habit] {
+        let active = habits.filter { !HabitManagementPersistence.isArchived($0.id) && $0.isScheduled(on: today) }
+        return active.filter { !$0.isCompleted(on: today) } + active.filter { $0.isCompleted(on: today) }
     }
 
-    // MARK: Settings button (the page-name island lives in AppRootView)
-
-    private var iPhoneTopIsland: some View {
-        HStack {
-            Button {
-                shell.showsSettings = true
-            } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(AppColors.accent)
-                    .frame(width: 44, height: 44)
-                    .modifier(DashboardGlassSurface(shape: Circle()))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("الإعدادات")
-
-            Spacer()
-        }
-        .padding(.horizontal, AppSpacing.screenPadding)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
-        .background(alignment: .top) {
-            LinearGradient(
-                colors: [AppColors.screenBackground, AppColors.screenBackground.opacity(0)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 84)
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
-        }
+    /// بصمة خفيفة لإعادة بناء لقطة العرض فقط عند تغيّر المدخلات الفعلية.
+    private var snapshotFingerprint: String {
+        let habitLogCount = habits.reduce(0) { $0 + $1.logs.count }
+        let doneTasks = tasks.filter(\.isDone).count
+        let doneGoals = goals.filter(\.isCompleted).count
+        return [
+            todayKey,
+            "h:\(habits.count)-\(habitLogCount)",
+            "t:\(tasks.count)-\(doneTasks)",
+            "g:\(goals.count)-\(doneGoals)",
+            "l:\(goalLinks.count)",
+            "m:\(taskMetas.count)",
+            "s:\(sleepLogs.count)-\(sleepSchedules.count)",
+            "f:\(financeTransactions.count)-\(financePrivacyLockEnabled)-\(financeHideAmounts)",
+            "b:\(busyDayKey)",
+            "w:\(weeklyReviewDismissedWeek)",
+            "q:\(quietHoursEnabled)-\(quietStartMinutes)",
+            "p:\(priorityData.count)",
+            "d:\(dismissalVersion)",
+            "r:\(recommendationActionVersion)",
+            "mg:\(pinnedMainGoalIDRaw)",
+            "er:\(eveningReviewVersion)"
+        ].joined(separator: "|")
     }
 
-    // MARK: Day Deck — progress, context, and the single next action
+    var body: some View {
+        let currentSnapshot = snapshot ?? buildSnapshot()
 
-    private var iPhoneDayDeck: some View {
-        let progress = combinedProgress
-        let allDone = progress.isComplete
-        let remaining = max(progress.total - progress.done, 0)
-        let action = HabitSmartEngine.nextBestAction(habits: habits, tasks: tasks)
-
-        return VStack(alignment: .leading, spacing: 14) {
-            dayDeckHeader
-
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 14) {
-                    dayDeckMetrics(progress: progress, allDone: allDone)
-                    dayDeckRing(progress: progress, allDone: allDone, remaining: remaining)
-                }
+        Group {
+            #if os(macOS)
+            macOSExperience(snapshot: currentSnapshot)
+            #else
+            iPhoneExperience(snapshot: currentSnapshot)
+            #endif
+        }
+        .appScreenBackground()
+        .appNativeNavigation(AppSection.dashboard.title, displayMode: .large)
+        .task(id: snapshotFingerprint) {
+            snapshot = buildSnapshot()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .dashboardQuickTaskRequested)) { _ in
+            if currentSnapshot.adaptiveState == .emptyStart {
+                newItemIsPriority = false
+                sheet = .task
             } else {
-                HStack(alignment: .center, spacing: 16) {
-                    dayDeckMetrics(progress: progress, allDone: allDone)
-                    Spacer(minLength: 0)
-                    dayDeckRing(progress: progress, allDone: allDone, remaining: remaining)
-                }
-            }
-
-            if action.kind != .allDone {
-                Divider().opacity(0.55)
-                nextActionRow(action)
-            } else if progress.total > 0 {
-                Divider().opacity(0.55)
-                allDoneRow
+                withAnimation(.snappy) { showsQuickAddTask = true }
             }
         }
-        .padding(16)
-        .background { dayDeckBackground }
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            AppColors.accent.opacity(0.22),
-                            AppColors.cardStroke,
-                            AppColors.cardStroke
-                        ],
-                        startPoint: .topTrailing,
-                        endPoint: .bottomLeading
-                    ),
-                    lineWidth: 1
-                )
-        }
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 12, y: 4)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("ملخص اليوم")
-        .accessibilityValue("\(progress.done) من \(progress.total)")
-    }
-
-    private var dayDeckHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(Date.now, format: .dateTime.weekday(.wide).day().month(.abbreviated).locale(AppLocale.current))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-
-                    Text(iPhoneGreeting)
-                        .font(.system(.title3, design: .rounded, weight: .bold))
-                        .foregroundStyle(.primary)
-                }
-
-                Spacer(minLength: 0)
-
-                if !dynamicTypeSize.isAccessibilitySize {
-                    dayDeckChips
-                }
-            }
-
-            if dynamicTypeSize.isAccessibilitySize {
-                dayDeckChips
-            }
-        }
-    }
-
-    private var dayDeckChips: some View {
-        HStack(spacing: 6) {
-            if bestCurrentStreak > 0 {
-                streakChip
-            }
-
-            if gamificationEnabled {
-                rewardsChip
-            }
-        }
-    }
-
-    private func dayDeckMetrics(progress: DailyProgress, allDone: Bool) -> some View {
-        let remaining = max(progress.total - progress.done, 0)
-        let taskProgress = tasks.progress()
-        let habitProgress = habits.dailyProgress()
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(progress.done)")
-                    .font(.system(size: 46, weight: .bold, design: .rounded))
-                    .foregroundStyle(allDone ? AppColors.emerald : Color.primary)
-                    .contentTransition(.numericText())
-                    .minimumScaleFactor(0.7)
-                    .lineLimit(1)
-
-                Text("/\(progress.total)")
-                    .font(.system(size: 23, weight: .semibold, design: .rounded))
-                    .foregroundStyle(AppColors.secondaryText)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
-            .environment(\.layoutDirection, .leftToRight)
-
-            Text(dayStatusLine(progress, remaining: remaining, allDone: allDone))
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(allDone ? AppColors.emerald : AppColors.secondaryText)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 14) {
-                miniDomainProgress(
-                    title: "المهام",
-                    done: taskProgress.done,
-                    total: taskProgress.total,
-                    tint: AppColors.electricIndigo
-                )
-                miniDomainProgress(
-                    title: "العادات",
-                    done: habitProgress.done,
-                    total: habitProgress.total,
-                    tint: AppColors.brightTeal
-                )
-            }
-            .padding(.top, 2)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func dayDeckRing(progress: DailyProgress, allDone: Bool, remaining: Int) -> some View {
-        let tint: Color = allDone ? AppColors.emerald : AppColors.accent
-
-        if progress.total == 0 {
-            CountdownRing(
-                progress: 0,
-                tint: tint,
-                lineWidth: 8,
-                centerValue: "—",
-                centerSubtitle: "ابدأ"
-            )
-            .frame(width: 82, height: 82)
-            .accessibilityHidden(true)
-        } else {
-            CountdownRing(
-                progress: progress.fraction,
-                tint: tint,
-                lineWidth: 8,
-                centerValue: allDone ? "✓" : "\(remaining)",
-                centerSubtitle: allDone ? nil : "باقي"
-            )
-            .frame(width: 82, height: 82)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private func miniDomainProgress(title: String, done: Int, total: Int, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(AppColors.secondaryText)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Text("\(done)/\(total)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(total > 0 && done == total ? AppColors.emerald : Color.primary)
-                    .contentTransition(.numericText())
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-
-            ProgressBar(
-                fraction: total == 0 ? 0 : Double(done) / Double(total),
-                tint: tint,
-                height: 3
-            )
-        }
-        .frame(maxWidth: 112, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title) \(done) من \(total)")
-    }
-
-    private var streakChip: some View {
-        Label("\(bestCurrentStreak)", systemImage: "flame.fill")
-            .font(.caption.weight(.bold).monospacedDigit())
-            .foregroundStyle(AppColors.luminousAmber)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(AppColors.luminousAmber.opacity(0.13), in: Capsule())
-            .accessibilityLabel("أفضل سلسلة \(ArabicCount.streakDays(bestCurrentStreak))")
-    }
-
-    private var rewardsChip: some View {
-        Button {
-            showsRewardsCenter = true
-        } label: {
-            Label("\(rewardSummary.level.level)", systemImage: "rosette")
-                .font(.caption.weight(.bold).monospacedDigit())
-                .foregroundStyle(AppColors.electricIndigo)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .frame(minHeight: 30)
-                .background(AppColors.electricIndigo.opacity(0.12), in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("المستوى \(rewardSummary.level.level)، \(rewardSummary.totalXP) نقطة")
-    }
-
-    private func dayStatusLine(_ progress: DailyProgress, remaining: Int, allDone: Bool) -> String {
-        if progress.total == 0 {
-            return "أضف أول مهمة أو عادة ليبدأ يومك"
-        }
-        if allDone {
-            return "أغلقت حلقة اليوم، أحسنت"
-        }
-        return "باقي \(remaining) من \(progress.total) لإغلاق اليوم"
-    }
-
-    private func nextActionRow(_ action: HabitSmartEngine.NextBestAction) -> some View {
-        let tint = HabitColor(rawValue: action.tintName)?.color ?? AppColors.accent
-
-        return Button {
-            switch action.kind {
-            case .atRiskHabit, .pendingToday: router.select(.habits)
-            case .overdueTasks: router.select(.tasks)
-            case .activeRoutine: router.select(.goals)
-            case .allDone: break
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: action.systemImage)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 32, height: 32)
-                    .background(tint.opacity(0.14), in: Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("التالي")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(tint)
-                    Text(action.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(action.subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Image(systemName: "chevron.forward")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(AppColors.secondaryText)
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("ينتقل إلى القسم المناسب")
-    }
-
-    private var allDoneRow: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AppColors.emerald)
-                .frame(width: 32, height: 32)
-                .background(AppColors.emerald.opacity(0.13), in: Circle())
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("أنجزت كل التزامات اليوم")
-                    .font(.subheadline.weight(.semibold))
-                Text("خذ لحظة للاحتفال قبل أن تبدأ الغد")
-                    .font(.caption2)
-                    .foregroundStyle(AppColors.secondaryText)
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var dayDeckBackground: some View {
-        ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(AppColors.cardBackground)
-
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            AppColors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
-                            AppColors.signalTeal.opacity(colorScheme == .dark ? 0.06 : 0.035),
-                            Color.clear
-                        ],
-                        startPoint: .topTrailing,
-                        endPoint: .bottomLeading
-                    )
-                )
-
-            Circle()
-                .strokeBorder(AppColors.accent.opacity(colorScheme == .dark ? 0.10 : 0.07), lineWidth: 18)
-                .frame(width: 190, height: 190)
-                .offset(x: 78, y: -92)
-                .allowsHitTesting(false)
-        }
-        .environment(\.layoutDirection, .leftToRight)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-    }
-
-    // MARK: Today's Priorities — the one deck the day leans on
-
-    private var iPhonePrioritiesDeck: some View {
-        let items = priorityItems
-        let done = items.count - pendingPriorityCount
-
-        return VStack(spacing: 0) {
-            prioritiesDeckHeader(done: done, total: items.count)
-
-            if items.isEmpty {
-                prioritiesDeckEmptyState
-            } else {
-                priorityProgressBar(done: done, total: items.count)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
-
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    priorityDeckRow(item)
-                    if index < items.count - 1 {
-                        Divider().padding(.leading, 56)
-                    }
-                }
-
-                if pendingPriorityCount == 0 {
-                    prioritiesAllDoneFooter
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: .macToggleInspector)) { _ in
+            withAnimation(.snappy) {
+                if inspectorSelection != nil {
+                    inspectorSelection = nil
+                } else if let firstPriority = currentSnapshot.topPriorities.first {
+                    inspectorSelection = .priority(firstPriority)
+                } else if let firstTask = focusTasks.first {
+                    inspectorSelection = .task(firstTask)
+                } else if let firstHabit = scheduledHabits.first {
+                    inspectorSelection = .habit(firstHabit)
+                } else if let rec = currentSnapshot.primaryRecommendation {
+                    inspectorSelection = .recommendation(rec)
                 }
             }
         }
-        .background {
-            ZStack {
-                AppColors.cardBackground
-                LinearGradient(
-                    colors: [
-                        AppColors.electricIndigo.opacity(colorScheme == .dark ? 0.16 : 0.09),
-                        Color.clear
-                    ],
-                    startPoint: .topTrailing,
-                    endPoint: .bottomLeading
-                )
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            AppColors.electricIndigo.opacity(colorScheme == .dark ? 0.45 : 0.30),
-                            AppColors.cardStroke
-                        ],
-                        startPoint: .topTrailing,
-                        endPoint: .bottomLeading
-                    ),
-                    lineWidth: 1
-                )
-        }
-    }
-
-    private func prioritiesDeckHeader(done: Int, total: Int) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if dynamicTypeSize.isAccessibilitySize {
-                HStack(alignment: .center, spacing: 10) {
-                    prioritiesFlagIcon
-                    prioritiesTitleBlock(done: done, total: total)
-                    Spacer(minLength: 0)
-                }
-
-                HStack(spacing: 10) {
-                    if total > 0 {
-                        prioritiesRing(done: done, total: total)
-                    }
-                    Spacer(minLength: 0)
-                    prioritiesAddMenu
-                }
-            } else {
-                HStack(alignment: .center, spacing: 10) {
-                    prioritiesFlagIcon
-                    prioritiesTitleBlock(done: done, total: total)
-                    Spacer(minLength: 4)
-
-                    if total > 0 {
-                        prioritiesRing(done: done, total: total)
-                    }
-
-                    prioritiesAddMenu
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
-    }
-
-    private var prioritiesFlagIcon: some View {
-        Image(systemName: "flag.fill")
-            .font(.system(size: 18, weight: .bold))
-            .foregroundStyle(.white)
-            .frame(width: 42, height: 42)
-            .background(
-                LinearGradient(
-                    colors: [AppColors.electricIndigo, AppColors.electricIndigo.opacity(0.72)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .shadow(color: AppColors.electricIndigo.opacity(0.28), radius: 7, y: 3)
-            .accessibilityHidden(true)
-    }
-
-    private func prioritiesTitleBlock(done: Int, total: Int) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text("أولويات اليوم")
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .accessibilityAddTraits(.isHeader)
-
-                if pendingPriorityCount > 0 {
-                    Text("\(pendingPriorityCount)")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(AppColors.electricIndigo)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(AppColors.electricIndigo.opacity(0.13), in: Capsule())
-                        .contentTransition(.numericText())
-                }
-            }
-
-            Text(prioritiesDeckSubtitle(done: done, total: total))
-                .font(.footnote)
-                .foregroundStyle(AppColors.secondaryText)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func prioritiesRing(done: Int, total: Int) -> some View {
-        ZStack {
-            ProgressRing(
-                progress: Double(done) / Double(total),
-                lineWidth: 4,
-                tint: pendingPriorityCount == 0 ? AppColors.emerald : AppColors.electricIndigo,
-                showsPercentage: false
-            )
-
-            Text("\(done)/\(total)")
-                .font(.caption2.weight(.bold).monospacedDigit())
-                .foregroundStyle(pendingPriorityCount == 0 ? AppColors.emerald : AppColors.electricIndigo)
-                .environment(\.layoutDirection, .leftToRight)
-        }
-        .frame(width: 42, height: 42)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("تقدّم أولويات اليوم")
-        .accessibilityValue("\(done) من \(total)")
-    }
-
-    private var prioritiesAddMenu: some View {
-        Menu {
-            Button("مهمة أولوية", systemImage: "checklist") { openTaskSheet(priority: true) }
-            Button("عادة أولوية", systemImage: "repeat") { openHabitSheet(priority: true) }
-        } label: {
-            Image(systemName: "plus")
-                .font(.footnote.weight(.bold))
-                .foregroundStyle(.white)
-                .frame(width: 32, height: 32)
-                .background(AppColors.electricIndigo, in: Circle())
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel("إضافة إلى أولويات اليوم")
-    }
-
-    private func prioritiesDeckSubtitle(done: Int, total: Int) -> String {
-        guard total > 0 else {
-            return "حدّد ما يجب إنجازه أولاً — مهمة أو عادة"
-        }
-        if pendingPriorityCount == 0 {
-            return "أنجزت كل أولويات اليوم"
-        }
-        if done == 0 {
-            return "لم تبدأ بعد — ابدأ بالأولى الآن"
-        }
-        return "أنجزت \(done) من \(total) — أكمل الباقي"
-    }
-
-    private func priorityProgressBar(done: Int, total: Int) -> some View {
-        let fraction = total == 0 ? 0 : Double(done) / Double(total)
-        return GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(AppColors.electricIndigo.opacity(0.12))
-
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [AppColors.electricIndigo, AppColors.emerald],
-                            startPoint: .trailing,
-                            endPoint: .leading
+        #endif
+        .sheet(item: $sheet, onDismiss: {
+            newItemIsPriority = false
+            presentationStore.invalidateAll()
+            snapshot = buildSnapshot()
+        }) { activeSheet in
+            Group {
+                switch activeSheet {
+                case .habit:
+                    AddEditHabitView(defaultsToPriority: newItemIsPriority)
+                case .task:
+                    AddEditTaskView(defaultsToPriority: newItemIsPriority)
+                case .financeIncome:
+                    FinanceTransactionEditorView(initialType: .income) { snap in
+                        financeUndoNotice = makeFinanceUndoNotice(
+                            message: isEnglish ? "Deleted “\(snap.label)”" : "حُذفت «\(snap.label)»",
+                            snapshot: snap,
+                            in: context
                         )
+                    }
+                case .financeExpense:
+                    FinanceTransactionEditorView(initialType: .expense) { snap in
+                        financeUndoNotice = makeFinanceUndoNotice(
+                            message: isEnglish ? "Deleted “\(snap.label)”" : "حُذفت «\(snap.label)»",
+                            snapshot: snap,
+                            in: context
+                        )
+                    }
+                case .sleep:
+                    SleepLogEditorView()
+                case .newGoal:
+                    GoalEditorView()
+                case .planner(let mode, let day):
+                    DailyPlannerView(initialMode: mode, initialDay: day)
+                case .focusTimer(let habit):
+                    let targetMins = max(HabitProgressService.config(for: habit.id, in: context)?.targetCount ?? 15, 1)
+                    FocusTimerView(habit: habit, targetMinutes: targetMins, day: today)
+                case .adhkar(let habit):
+                    let configured = HabitSmartPersistence.profile(for: habit.id).adhkarPeriod
+                    AdhkarView(
+                        initialPeriod: configured ?? AdhkarPeriod.matchingHabitName(habit.name),
+                        linkedHabit: habit,
+                        linkedDay: today
                     )
-                    .frame(width: max(proxy.size.width * fraction, fraction > 0 ? 6 : 0))
-            }
-        }
-        .frame(height: 6)
-        .animation(.snappy, value: fraction)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("تقدّم أولويات اليوم")
-        .accessibilityValue("\(done) من \(total)")
-    }
-
-    private var prioritiesDeckEmptyState: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "flag.slash.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppColors.electricIndigo)
-                    .frame(width: 32, height: 32)
-                    .background(AppColors.electricIndigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("لا أولويات محددة بعد")
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Text("عند إضافة مهمة أو عادة، فعّل «من أولويات اليوم» لتظهر هنا.")
-                        .font(.caption)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: 8) {
-                    priorityQuickAddButton("مهمة أولوية", systemImage: "checklist", tint: AppColors.electricIndigo) {
-                        openTaskSheet(priority: true)
-                    }
-                    priorityQuickAddButton("عادة أولوية", systemImage: "repeat", tint: AppColors.brightTeal) {
-                        openHabitSheet(priority: true)
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    priorityQuickAddButton("مهمة أولوية", systemImage: "checklist", tint: AppColors.electricIndigo) {
-                        openTaskSheet(priority: true)
-                    }
-                    priorityQuickAddButton("عادة أولوية", systemImage: "repeat", tint: AppColors.brightTeal) {
-                        openHabitSheet(priority: true)
-                    }
                 }
             }
+            .appSheetPresentation()
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 14)
+        .sheet(isPresented: $showsRewardsCenter) {
+            RewardsCenterView(summary: rewardSummary)
+                .appSheetPresentation()
+        }
+        .financeUndoBanner($financeUndoNotice)
+        .confirmationDialog(
+            isEnglish ? "Confirm Action" : "تأكيد الإجراء",
+            isPresented: Binding(
+                get: { pendingRecommendationConfirmation != nil },
+                set: { if !$0 { pendingRecommendationConfirmation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingRecommendationConfirmation {
+                Button(pending.descriptor.title) {
+                    commitRecommendationAction(pending.recommendation)
+                    pendingRecommendationConfirmation = nil
+                }
+                Button(isEnglish ? "Cancel" : "إلغاء", role: .cancel) {
+                    pendingRecommendationConfirmation = nil
+                }
+            }
+        } message: {
+            if let pending = pendingRecommendationConfirmation, let impact = pending.descriptor.impactSummary {
+                Text(impact)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let token = recommendationUndoToken {
+                HStack(spacing: AppSpacing.sm) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(AppColors.emerald)
+                    Text(token.message)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button(isEnglish ? "Undo" : "تراجع") {
+                        undoRecommendationAction(token)
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(theme.colorIdentity.accent)
+                    .buttonStyle(.plain)
+                    Button {
+                        withAnimation(.snappy) { recommendationUndoToken = nil }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(AppColors.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .appCard(padding: AppSpacing.sm, cornerRadius: AppRadius.card)
+                .padding(.horizontal, AppSpacing.md)
+                .padding(.bottom, AppSpacing.md)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
     }
 
-    private func priorityQuickAddButton(
-        _ title: String,
-        systemImage: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .background(tint.opacity(0.11), in: Capsule())
-                .contentShape(Capsule())
+    // MARK: - iPhone Experience (Compact Vertical Command Cockpit)
+
+    #if os(iOS)
+    private func iPhoneExperience(snapshot: DashboardSnapshot) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    DashboardHeaderView(
+                        greeting: greeting,
+                        displayName: userDisplayName,
+                        snapshot: snapshot,
+                        bestStreak: bestCurrentStreak,
+                        totalXP: rewardSummary.totalXP,
+                        gamificationEnabled: gamificationEnabled,
+                        isCompact: true,
+                        onToggleBusyDay: toggleBusyDay,
+                        onOpenSettings: { shell.showsSettings = true },
+                        onOpenRewards: { showsRewardsCenter = true },
+                        onOpenHabits: { router.select(.habits) },
+                        onQuickAction: handleQuickAction
+                    )
+
+                    if snapshot.adaptiveState == .emptyStart {
+                        DashboardEmptyLaunchpad(
+                            onAddTask: { sheet = .task },
+                            onAddHabit: { sheet = .habit },
+                            onAddGoal: { sheet = .newGoal }
+                        )
+                    } else {
+                        if snapshot.shouldShowWeeklyReviewBanner {
+                            weeklyReviewBanner(summary: snapshot.weeklyReviewSummary)
+                        }
+
+                        primaryRecommendationSection(snapshot: snapshot)
+
+                        DashboardAdaptiveActionCard(
+                            snapshot: snapshot,
+                            onDeferTaskToTomorrow: deferTaskToTomorrow,
+                            onOpenPlanner: { openPlanner(mode: .timeline) },
+                            onDisableBusyDay: { busyDayKey = "" },
+                            onSaveEveningReview: { note, suggestion in
+                                saveEveningReviewSnapshot(note: note, suggestion: suggestion, snapshot: snapshot)
+                            }
+                        )
+
+                        DashboardPrioritiesCard(
+                            items: snapshot.topPriorities,
+                            totalCount: snapshot.totalPriorityCandidatesCount,
+                            isBusyDay: snapshot.isBusyDay,
+                            today: today,
+                            selectedID: nil,
+                            habitLookup: { id in habits.first(where: { $0.id == id }) },
+                            onToggleItem: togglePriorityItem,
+                            onStartHabitTimer: { sheet = .focusTimer($0) },
+                            onUnpinItem: unpinPriorityItem,
+                            onSelectItem: { openPriorityDestination($0) },
+                            onOpenPlanner: { openPlanner(mode: .timeline) },
+                            onAddPriorityTask: {
+                                newItemIsPriority = true
+                                sheet = .task
+                            },
+                            onAddPriorityHabit: {
+                                newItemIsPriority = true
+                                sheet = .habit
+                            }
+                        )
+
+                        DashboardTimelineCard(
+                            entries: snapshot.timelineEntries,
+                            currentPeriod: snapshot.currentTimelinePeriod,
+                            onOpenPlanner: { openPlanner(mode: .timeline) }
+                        )
+
+                        DashboardExecutionCard(
+                            today: today,
+                            focusTasks: focusTasks,
+                            scheduledHabits: scheduledHabits,
+                            taskPriorityByID: taskPriorityByID,
+                            linkedGoalByTaskID: linkedGoalByTaskID,
+                            priorityPins: priorityPins,
+                            isBusyDay: snapshot.isBusyDay,
+                            isCompact: true,
+                            selectedTaskID: nil,
+                            selectedHabitID: nil,
+                            showsQuickAdd: $showsQuickAddTask,
+                            quickTaskTitle: $quickTaskTitle,
+                            expandsDoneTasks: $expandsDoneTasks,
+                            expandsDoneHabits: $expandsDoneHabits,
+                            onAddQuickTask: addQuickTask,
+                            onToggleTask: toggleTask,
+                            onPinTask: setTaskPinned,
+                            onPinHabit: setHabitPinned,
+                            onMakeUpHabit: makeUpHabit,
+                            onStartHabitTimer: { sheet = .focusTimer($0) },
+                            onSelectTask: { _ in router.select(.tasks) },
+                            onSelectHabit: { _ in router.select(.habits) },
+                            onOpenAllTasks: { router.select(.tasks) },
+                            onOpenAllHabits: { router.select(.habits) },
+                            onOpenAddTaskSheet: { sheet = .task },
+                            onOpenAddHabitSheet: { sheet = .habit },
+                            onToggleBusyDay: toggleBusyDay
+                        )
+
+                        glimpsesStack(snapshot: snapshot, isCompact: true)
+                    }
+                }
+                .appScreenContent(maxWidth: 720)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar(.hidden, for: .navigationBar)
+            .onChange(of: showsQuickAddTask) { _, isShowing in
+                guard isShowing else { return }
+                withAnimation(.snappy) {
+                    proxy.scrollTo("dashboardQuickAdd", anchor: .center)
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityHint("يفتح النموذج مع تفعيل خيار أولويات اليوم")
+    }
+    #endif
+
+    // MARK: - macOS Experience (Adaptive Multi-Column Studio + MacInspectorShell)
+
+    #if os(macOS)
+    private func macOSExperience(snapshot: DashboardSnapshot) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            GeometryReader { geo in
+                let isCompactWidth = geo.size.width < 720
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AppSpacing.md) {
+                        DashboardHeaderView(
+                            greeting: greeting,
+                            displayName: userDisplayName,
+                            snapshot: snapshot,
+                            bestStreak: bestCurrentStreak,
+                            totalXP: rewardSummary.totalXP,
+                            gamificationEnabled: gamificationEnabled,
+                            isCompact: isCompactWidth,
+                            onToggleBusyDay: toggleBusyDay,
+                            onOpenSettings: nil,
+                            onOpenRewards: { showsRewardsCenter = true },
+                            onOpenHabits: { router.select(.habits) },
+                            onQuickAction: handleQuickAction
+                        )
+
+                        if snapshot.adaptiveState == .emptyStart {
+                            DashboardEmptyLaunchpad(
+                                onAddTask: { sheet = .task },
+                                onAddHabit: { sheet = .habit },
+                                onAddGoal: { sheet = .newGoal }
+                            )
+                        } else {
+                            if snapshot.shouldShowWeeklyReviewBanner {
+                                weeklyReviewBanner(summary: snapshot.weeklyReviewSummary)
+                            }
+
+                            if !isCompactWidth {
+                                HStack(alignment: .top, spacing: AppSpacing.md) {
+                                    VStack(alignment: .leading, spacing: AppSpacing.md) {
+                                        primaryRecommendationSection(snapshot: snapshot)
+
+                                        DashboardAdaptiveActionCard(
+                                            snapshot: snapshot,
+                                            onDeferTaskToTomorrow: deferTaskToTomorrow,
+                                            onOpenPlanner: { openPlanner(mode: .timeline) },
+                                            onDisableBusyDay: { busyDayKey = "" },
+                                            onSaveEveningReview: { note, suggestion in
+                                                saveEveningReviewSnapshot(note: note, suggestion: suggestion, snapshot: snapshot)
+                                            }
+                                        )
+
+                                        DashboardPrioritiesCard(
+                                            items: snapshot.topPriorities,
+                                            totalCount: snapshot.totalPriorityCandidatesCount,
+                                            isBusyDay: snapshot.isBusyDay,
+                                            today: today,
+                                            selectedID: selectedPriorityID,
+                                            habitLookup: { id in habits.first(where: { $0.id == id }) },
+                                            onToggleItem: togglePriorityItem,
+                                            onStartHabitTimer: { sheet = .focusTimer($0) },
+                                            onUnpinItem: unpinPriorityItem,
+                                            onSelectItem: { inspectorSelection = .priority($0) },
+                                            onOpenPlanner: { openPlanner(mode: .timeline) },
+                                            onAddPriorityTask: {
+                                                newItemIsPriority = true
+                                                sheet = .task
+                                            },
+                                            onAddPriorityHabit: {
+                                                newItemIsPriority = true
+                                                sheet = .habit
+                                            }
+                                        )
+
+                                        DashboardTimelineCard(
+                                            entries: snapshot.timelineEntries,
+                                            currentPeriod: snapshot.currentTimelinePeriod,
+                                            onOpenPlanner: { openPlanner(mode: .timeline) }
+                                        )
+
+                                        DashboardExecutionCard(
+                                            today: today,
+                                            focusTasks: focusTasks,
+                                            scheduledHabits: scheduledHabits,
+                                            taskPriorityByID: taskPriorityByID,
+                                            linkedGoalByTaskID: linkedGoalByTaskID,
+                                            priorityPins: priorityPins,
+                                            isBusyDay: snapshot.isBusyDay,
+                                            isCompact: geo.size.width < 1040,
+                                            selectedTaskID: selectedTaskID,
+                                            selectedHabitID: selectedHabitID,
+                                            showsQuickAdd: $showsQuickAddTask,
+                                            quickTaskTitle: $quickTaskTitle,
+                                            expandsDoneTasks: $expandsDoneTasks,
+                                            expandsDoneHabits: $expandsDoneHabits,
+                                            onAddQuickTask: addQuickTask,
+                                            onToggleTask: toggleTask,
+                                            onPinTask: setTaskPinned,
+                                            onPinHabit: setHabitPinned,
+                                            onMakeUpHabit: makeUpHabit,
+                                            onStartHabitTimer: { sheet = .focusTimer($0) },
+                                            onSelectTask: { inspectorSelection = .task($0) },
+                                            onSelectHabit: { inspectorSelection = .habit($0) },
+                                            onOpenAllTasks: { router.select(.tasks) },
+                                            onOpenAllHabits: { router.select(.habits) },
+                                            onOpenAddTaskSheet: { sheet = .task },
+                                            onOpenAddHabitSheet: { sheet = .habit },
+                                            onToggleBusyDay: toggleBusyDay
+                                        )
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                                    VStack(alignment: .leading, spacing: AppSpacing.md) {
+                                        glimpsesStack(snapshot: snapshot, isCompact: false)
+                                    }
+                                    .frame(width: min(360, max(290, geo.size.width * 0.34)), alignment: .topLeading)
+                                }
+                            } else {
+                                VStack(alignment: .leading, spacing: AppSpacing.md) {
+                                    primaryRecommendationSection(snapshot: snapshot)
+
+                                    DashboardAdaptiveActionCard(
+                                        snapshot: snapshot,
+                                        onDeferTaskToTomorrow: deferTaskToTomorrow,
+                                        onOpenPlanner: { openPlanner(mode: .timeline) },
+                                        onDisableBusyDay: { busyDayKey = "" },
+                                        onSaveEveningReview: { note, suggestion in
+                                            saveEveningReviewSnapshot(note: note, suggestion: suggestion, snapshot: snapshot)
+                                        }
+                                    )
+
+                                    DashboardPrioritiesCard(
+                                        items: snapshot.topPriorities,
+                                        totalCount: snapshot.totalPriorityCandidatesCount,
+                                        isBusyDay: snapshot.isBusyDay,
+                                        today: today,
+                                        selectedID: selectedPriorityID,
+                                        habitLookup: { id in habits.first(where: { $0.id == id }) },
+                                        onToggleItem: togglePriorityItem,
+                                        onStartHabitTimer: { sheet = .focusTimer($0) },
+                                        onUnpinItem: unpinPriorityItem,
+                                        onSelectItem: { inspectorSelection = .priority($0) },
+                                        onOpenPlanner: { openPlanner(mode: .timeline) },
+                                        onAddPriorityTask: {
+                                            newItemIsPriority = true
+                                            sheet = .task
+                                        },
+                                        onAddPriorityHabit: {
+                                            newItemIsPriority = true
+                                            sheet = .habit
+                                        }
+                                    )
+
+                                    DashboardTimelineCard(
+                                        entries: snapshot.timelineEntries,
+                                        currentPeriod: snapshot.currentTimelinePeriod,
+                                        onOpenPlanner: { openPlanner(mode: .timeline) }
+                                    )
+
+                                    DashboardExecutionCard(
+                                        today: today,
+                                        focusTasks: focusTasks,
+                                        scheduledHabits: scheduledHabits,
+                                        taskPriorityByID: taskPriorityByID,
+                                        linkedGoalByTaskID: linkedGoalByTaskID,
+                                        priorityPins: priorityPins,
+                                        isBusyDay: snapshot.isBusyDay,
+                                        isCompact: true,
+                                        selectedTaskID: selectedTaskID,
+                                        selectedHabitID: selectedHabitID,
+                                        showsQuickAdd: $showsQuickAddTask,
+                                        quickTaskTitle: $quickTaskTitle,
+                                        expandsDoneTasks: $expandsDoneTasks,
+                                        expandsDoneHabits: $expandsDoneHabits,
+                                        onAddQuickTask: addQuickTask,
+                                        onToggleTask: toggleTask,
+                                        onPinTask: setTaskPinned,
+                                        onPinHabit: setHabitPinned,
+                                        onMakeUpHabit: makeUpHabit,
+                                        onStartHabitTimer: { sheet = .focusTimer($0) },
+                                        onSelectTask: { inspectorSelection = .task($0) },
+                                        onSelectHabit: { inspectorSelection = .habit($0) },
+                                        onOpenAllTasks: { router.select(.tasks) },
+                                        onOpenAllHabits: { router.select(.habits) },
+                                        onOpenAddTaskSheet: { sheet = .task },
+                                        onOpenAddHabitSheet: { sheet = .habit },
+                                        onToggleBusyDay: toggleBusyDay
+                                    )
+
+                                    glimpsesStack(snapshot: snapshot, isCompact: true)
+                                }
+                            }
+                        }
+                    }
+                    .appScreenContent(maxWidth: .infinity)
+                }
+            }
+
+            if inspectorSelection != nil {
+                MacInspectorShell(
+                    title: isEnglish ? "Quick Inspector" : "المعاينة السريعة",
+                    onClose: {
+                        withAnimation(.snappy) {
+                            inspectorSelection = nil
+                        }
+                    }
+                ) {
+                    macOSInspectorContent
+                }
+                .frame(width: 320)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy, value: inspectorSelection)
     }
 
-    private var prioritiesAllDoneFooter: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(AppColors.emerald)
+    private var selectedPriorityID: UUID? {
+        if case .priority(let item) = inspectorSelection { return item.id }
+        return nil
+    }
 
-            Text("أنجزت كل أولويات اليوم — أنت في المقدمة")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(AppColors.emerald)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+    private var selectedTaskID: UUID? {
+        if case .task(let task) = inspectorSelection { return task.id }
+        return nil
+    }
 
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(AppColors.emerald.opacity(0.08))
+    private var selectedHabitID: UUID? {
+        if case .habit(let habit) = inspectorSelection { return habit.id }
+        return nil
     }
 
     @ViewBuilder
-    private func priorityDeckRow(_ item: DashboardPriorityItem) -> some View {
-        switch item {
-        case .task(let task):
-            priorityTaskRow(task)
-        case .habit(let habit):
-            priorityHabitRow(habit)
-        }
-    }
+    private var macOSInspectorContent: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.md) {
+            switch inspectorSelection {
+            case .priority(let item):
+                if item.kind == .habit, let habit = habits.first(where: { $0.id == item.id }) {
+                    habitInspectorBody(habit)
+                } else {
+                    VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                        DomainBadge(
+                            title: isEnglish ? "Task" : "مهمة",
+                            systemImage: item.systemImage,
+                            tint: item.tint
+                        )
+                        Text(item.title)
+                            .font(AppTypography.rowTitle)
+                        if let sub = item.subtitle, !sub.isEmpty {
+                            Text(sub)
+                                .font(AppTypography.caption)
+                                .foregroundStyle(AppColors.secondaryText)
+                        }
+                        Divider()
+                        Button {
+                            togglePriorityItem(item)
+                            inspectorSelection = nil
+                        } label: {
+                            Label(
+                                item.isDone
+                                    ? (isEnglish ? "Mark Incomplete" : "إلغاء الإنجاز")
+                                    : (isEnglish ? "Complete Now" : "إنجاز الآن"),
+                                systemImage: item.isDone ? "arrow.uturn.backward.circle" : "checkmark.circle.fill"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
 
-    private func priorityTaskRow(_ task: DailyTask) -> some View {
-        let done = task.isDone
-        let overdue = task.isOverdue()
-        let linkedGoal = GoalLinkService.goal(for: task, goals: goals, links: goalLinks)
-        let tint: Color = overdue ? AppColors.crimson : AppColors.electricIndigo
-        let priority = taskPriorityByID[task.id] ?? .none
+                        Button {
+                            openPriorityDestination(item)
+                        } label: {
+                            Label(isEnglish ? "Open Full Workspace" : "فتح القسم الكامل", systemImage: "arrow.up.right.square")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                    }
+                }
 
-        return HStack(alignment: .top, spacing: 10) {
-            CompletionButton(isDone: done, tint: tint) {
-                withAnimation(.snappy) { task.toggle() }
-                try? context.save()
-            }
-            .padding(.top, 1)
+            case .task(let task):
+                VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                    DomainBadge(
+                        title: isEnglish ? "Task" : "مهمة",
+                        systemImage: "checklist",
+                        tint: DesignTokens.DomainColor.tasks.color
+                    )
+                    Text(task.title)
+                        .font(AppTypography.rowTitle)
+                    if let goalTitle = linkedGoalByTaskID[task.id] {
+                        Label(goalTitle, systemImage: "target")
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.DomainColor.goals.color)
+                    }
+                    Divider()
+                    Button {
+                        toggleTask(task)
+                        inspectorSelection = nil
+                    } label: {
+                        Label(
+                            task.isDone
+                                ? (isEnglish ? "Mark Incomplete" : "إلغاء الإنجاز")
+                                : (isEnglish ? "Complete Task" : "إنجاز المهمة"),
+                            systemImage: task.isDone ? "arrow.uturn.backward.circle" : "checkmark.circle.fill"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(task.title)
-                    .font(.headline.weight(.semibold))
-                    .strikethrough(done, color: AppColors.secondaryText)
-                    .foregroundStyle(done ? AppColors.secondaryText : Color.primary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        router.select(.tasks)
+                    } label: {
+                        Label(isEnglish ? "Open Tasks" : "فتح المهام", systemImage: "arrow.up.right.square")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                }
 
-                HStack(spacing: 6) {
-                    priorityTypeBadge("مهمة", systemImage: "checklist", tint: AppColors.electricIndigo)
+            case .habit(let habit):
+                habitInspectorBody(habit)
 
-                    if priority != .none {
-                        Text(priority.title)
+            case .recommendation(let rec):
+                let fields = UnifiedRecommendationDisplayFields(from: rec)
+                let descriptor = RecommendationActionService.describeAction(
+                    for: rec,
+                    tasks: tasks,
+                    habits: habits,
+                    goals: goals
+                )
+                let lifecycle = RecommendationStateStore.lifecycleState(for: rec)
+
+                VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                    HStack(spacing: 6) {
+                        DomainBadge(
+                            title: rec.category.title,
+                            systemImage: iconForRecommendation(rec),
+                            tint: tintForRecommendation(rec)
+                        )
+                        Text(fields.basisTitle)
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(priority.color)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(priority.color.opacity(0.11), in: Capsule())
+                            .foregroundStyle(AppColors.secondaryText)
                     }
-
-                    if overdue {
-                        DeadlinePill(text: "متأخرة", systemImage: nil, tone: .overdue)
+                    Text(fields.title)
+                        .font(AppTypography.rowTitle)
+                    if let explanation = fields.explanation {
+                        Text(explanation)
+                            .font(AppTypography.caption)
+                            .foregroundStyle(AppColors.secondaryText)
                     }
-
-                    if let linkedGoal {
-                        Label(linkedGoal.title, systemImage: "target")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(AppColors.electricIndigo)
-                            .lineLimit(1)
+                    if let evidence = fields.evidence {
+                        Label(evidence, systemImage: "chart.line.uptrend.xyaxis")
+                            .font(.caption2)
+                            .foregroundStyle(tintForRecommendation(rec))
                     }
-
-                    if done, let completedAt = task.completedAt {
-                        Text(completedAt.formatted(.dateTime.hour().minute().locale(AppLocale.arabic)))
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(AppColors.emerald)
-                            .environment(\.layoutDirection, .leftToRight)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .lineLimit(1)
-            }
-
-            priorityRowMenu(taskTitle: task.title) {
-                Button("إزالة من أولويات اليوم", systemImage: "flag.slash") {
-                    unpinTask(task.id)
-                }
-                Button("عرض كل المهام", systemImage: "checklist") {
-                    router.select(.tasks)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .contentShape(Rectangle())
-    }
-
-    private func priorityHabitRow(_ habit: Habit) -> some View {
-        let done = habit.isCompleted()
-        let streak = habit.currentStreak()
-        let timeText = habit.reminderMinutes.map {
-            HabitReminder.formatted(minutes: $0, locale: AppLocale.arabic)
-        }
-        let cue = habit.cue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let identity = habit.identity.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return HStack(alignment: .top, spacing: 10) {
-            HabitCheckControl(habit: habit, done: done)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(habit.name)
-                    .font(.headline.weight(.semibold))
-                    .strikethrough(done, color: AppColors.secondaryText)
-                    .foregroundStyle(done ? AppColors.secondaryText : Color.primary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: 6) {
-                    priorityTypeBadge("عادة", systemImage: "repeat", tint: AppColors.brightTeal)
-
-                    if let timeText {
-                        habitTimeBadge(timeText, tint: habit.color, dimmed: done)
-                    }
-
-                    if streak > 0 {
-                        Label(ArabicCount.streakDays(streak), systemImage: "flame.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AppColors.luminousAmber)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .lineLimit(1)
-
-                if !cue.isEmpty {
-                    Label(cue, systemImage: "link")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(done ? AppColors.secondaryText : habit.color)
-                        .lineLimit(1)
-                }
-
-                if !identity.isEmpty {
-                    Label(identity, systemImage: "person.fill")
+                    Text("\(fields.sourceEngineTitle) · \(fields.confidenceTitle) · \(fields.sufficiencyTitle)")
                         .font(.caption2)
                         .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
-                }
-            }
-
-            priorityRowMenu(taskTitle: habit.name) {
-                Button("إزالة من أولويات اليوم", systemImage: "flag.slash") {
-                    unpinHabit(habit.id)
-                }
-                Button("عرض كل العادات", systemImage: "repeat") {
-                    router.select(.habits)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .contentShape(Rectangle())
-    }
-
-    private func priorityTypeBadge(_ title: String, systemImage: String, tint: Color) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.11), in: Capsule())
-    }
-
-    private func priorityRowMenu<Content: View>(
-        taskTitle: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        Menu(content: content) {
-            Image(systemName: "ellipsis")
-                .font(.footnote.weight(.bold))
-                .foregroundStyle(AppColors.secondaryText)
-                .frame(width: 30, height: 30)
-                .contentShape(Rectangle())
-        }
-        .frame(width: 44, height: 44)
-        .accessibilityLabel("خيارات \(taskTitle)")
-    }
-
-    // MARK: Priority sheet + pin helpers
-
-    private func openTaskSheet(priority: Bool = false) {
-        newItemIsPriority = priority
-        sheet = .task
-    }
-
-    private func openHabitSheet(priority: Bool = false) {
-        newItemIsPriority = priority
-        sheet = .habit
-    }
-
-    private func pinTask(_ taskID: UUID) {
-        var data = priorityData
-        DailyPriorityStore.setTask(taskID, pinned: true, in: &data)
-        withAnimation(.snappy) { priorityData = data }
-    }
-
-    private func unpinTask(_ taskID: UUID) {
-        var data = priorityData
-        DailyPriorityStore.setTask(taskID, pinned: false, in: &data)
-        withAnimation(.snappy) { priorityData = data }
-    }
-
-    private func pinHabit(_ habitID: UUID) {
-        var data = priorityData
-        DailyPriorityStore.setHabit(habitID, pinned: true, in: &data)
-        withAnimation(.snappy) { priorityData = data }
-    }
-
-    private func unpinHabit(_ habitID: UUID) {
-        var data = priorityData
-        DailyPriorityStore.setHabit(habitID, pinned: false, in: &data)
-        withAnimation(.snappy) { priorityData = data }
-    }
-
-    // MARK: Execution Surface — tasks and habits in one continuous plan
-
-    private var iPhoneExecutionSurface: some View {
-        VStack(spacing: 0) {
-            executionHeader
-
-            taskZone
-            zoneDivider
-            habitZone
-        }
-        .background(AppColors.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(AppColors.cardStroke, lineWidth: 1)
-        }
-    }
-
-    private var executionHeader: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("خطة اليوم")
-                .font(AppTypography.sectionTitle)
-                .foregroundStyle(.primary)
-            Text(executionSummary)
-                .font(.caption)
-                .foregroundStyle(AppColors.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
-    }
-
-    private var zoneDivider: some View {
-        Rectangle()
-            .fill(AppColors.cardStroke.opacity(0.7))
-            .frame(height: 1)
-            .padding(.horizontal, 12)
-    }
-
-    @ViewBuilder
-    private var taskZone: some View {
-        let pending = focusTasks.filter { !$0.isDone }
-        let allDone = !focusTasks.isEmpty && pending.isEmpty
-        let source = expandsDoneTasks ? focusTasks : pending
-        let limit = expandsDoneTasks ? source.count : 4
-        let shown = Array(source.prefix(limit))
-
-        VStack(spacing: 0) {
-            executionZoneHeader(
-                title: "مهام اليوم",
-                systemImage: "checklist",
-                tint: AppColors.electricIndigo,
-                count: pendingTaskCount,
-                onShowAll: { router.select(.tasks) },
-                onAdd: { openTaskSheet() }
-            )
-
-            if showsQuickAdd {
-                quickTaskRow
-                Divider().padding(.leading, 52)
-            }
-
-            if focusTasks.isEmpty {
-                emptyZoneRow(
-                    text: tasks.isEmpty ? "لا توجد مهام بعد." : "لا مهام متبقية لليوم.",
-                    systemImage: "checkmark.seal.fill",
-                    tint: AppColors.emerald
-                )
-            } else if allDone && !expandsDoneTasks {
-                collapsedZoneRow(
-                    text: "كل المهام مكتملة (\(focusTasks.count))",
-                    tint: AppColors.emerald
-                ) {
-                    withAnimation(.snappy) { expandsDoneTasks = true }
-                }
-            } else {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, task in
-                    iPhoneTaskRow(task)
-                    if index < shown.count - 1 {
-                        Divider().padding(.leading, 52)
-                    }
-                }
-
-                if !expandsDoneTasks && pending.count > shown.count {
-                    Divider().padding(.leading, 52)
-                    zoneFooter(text: "عرض كل المهام (\(pending.count))", tint: AppColors.electricIndigo) {
-                        router.select(.tasks)
-                    }
-                }
-
-                if expandsDoneTasks && !pending.isEmpty {
-                    hideDoneRow("إخفاء المكتملة") {
-                        withAnimation(.snappy) { expandsDoneTasks = false }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var habitZone: some View {
-        let limit = expandsDoneHabits ? scheduledHabits.count : 3
-        let shown = Array(scheduledHabits.prefix(limit))
-        let allDone = !scheduledHabits.isEmpty && pendingHabitCount == 0
-
-        VStack(spacing: 0) {
-            executionZoneHeader(
-                title: "عادات اليوم",
-                systemImage: "repeat",
-                tint: AppColors.brightTeal,
-                count: pendingHabitCount,
-                showsBusyToggle: true,
-                onShowAll: { router.select(.habits) },
-                onAdd: { sheet = .habit }
-            )
-
-            if shown.isEmpty {
-                emptyZoneRow(
-                    text: habits.isEmpty ? "لا توجد عادات بعد." : "لا عادات مجدولة لليوم.",
-                    systemImage: "moon.zzz.fill",
-                    tint: habits.isEmpty ? AppColors.brightTeal : AppColors.secondaryText
-                )
-            } else if allDone && !expandsDoneHabits {
-                collapsedZoneRow(
-                    text: "كل العادات مكتملة (\(scheduledHabits.count))",
-                    tint: AppColors.brightTeal
-                ) {
-                    withAnimation(.snappy) { expandsDoneHabits = true }
-                }
-            } else {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, habit in
-                    iPhoneHabitRow(habit)
-                    if index < shown.count - 1 {
-                        Divider().padding(.leading, 52)
-                    }
-                }
-
-                if scheduledHabits.count > limit {
-                    Divider().padding(.leading, 52)
-                    zoneFooter(text: "عرض كل العادات (\(scheduledHabits.count))", tint: AppColors.brightTeal) {
-                        router.select(.habits)
-                    }
-                }
-
-                if allDone {
-                    hideDoneRow("إخفاء المكتملة") {
-                        withAnimation(.snappy) { expandsDoneHabits = false }
-                    }
-                }
-            }
-        }
-    }
-
-    private func executionZoneHeader(
-        title: String,
-        systemImage: String,
-        tint: Color,
-        count: Int,
-        showsBusyToggle: Bool = false,
-        onShowAll: @escaping () -> Void,
-        onAdd: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 7) {
-            Button(action: onShowAll) {
-                HStack(spacing: 7) {
-                    Image(systemName: systemImage)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(tint)
-                        .frame(width: 24, height: 24)
-                        .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-                    Text(title)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-
-                    if count > 0 {
-                        Text("\(count)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(tint)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(tint.opacity(0.13), in: Capsule())
-                            .contentTransition(.numericText())
-                    }
-
-                    Image(systemName: "chevron.forward")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(AppColors.secondaryText)
-                        .opacity(0.75)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("عرض كل \(title)")
-
-            Spacer(minLength: 4)
-
-            if showsBusyToggle && !scheduledHabits.isEmpty {
-                Button {
-                    withAnimation(.snappy) { busyBinding.wrappedValue.toggle() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: isBusyDay ? "bolt.fill" : "bolt")
-                        if !dynamicTypeSize.isAccessibilitySize {
-                            Text("مزدحم")
-                                .lineLimit(1)
-                        }
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(isBusyDay ? AppColors.luminousAmber : AppColors.secondaryText)
-                    .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 8 : 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        isBusyDay ? AppColors.luminousAmber.opacity(0.15) : AppColors.secondarySurface,
-                        in: Capsule()
-                    )
-                    .frame(minHeight: 32)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("وضع اليوم المزدحم")
-                .accessibilityValue(isBusyDay ? "مفعل" : "غير مفعل")
-            }
-
-            Button(action: onAdd) {
-                Image(systemName: "plus")
-                    .font(.footnote.weight(.bold))
-                    .foregroundStyle(tint)
-                    .frame(width: 30, height: 30)
-                    .background(tint.opacity(0.13), in: Circle())
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("إضافة")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 2)
-        .background(AppColors.cardBackground)
-    }
-
-    private func iPhoneTaskRow(_ task: DailyTask) -> some View {
-        let linkedGoal = GoalLinkService.goal(for: task, goals: goals, links: goalLinks)
-        let overdue = task.isOverdue()
-        let tint: Color = overdue ? AppColors.crimson : AppColors.electricIndigo
-
-        return HStack(spacing: 6) {
-            CompletionButton(isDone: task.isDone, tint: tint) {
-                withAnimation(.snappy) { task.toggle() }
-                try? context.save()
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(task.title)
-                    .font(.subheadline.weight(.medium))
-                    .strikethrough(task.isDone, color: AppColors.secondaryText)
-                    .foregroundStyle(task.isDone ? AppColors.secondaryText : Color.primary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if overdue || linkedGoal != nil || task.isDone {
-                    HStack(spacing: 6) {
-                        if overdue {
-                            DeadlinePill(
-                                text: "متأخرة · \(task.day.formatted(.relative(presentation: .named)))",
-                                systemImage: nil,
-                                tone: .overdue
-                            )
-                        }
-                        if let linkedGoal {
-                            Label(linkedGoal.title, systemImage: "target")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(AppColors.electricIndigo)
-                                .lineLimit(1)
-                        }
-                        if task.isDone, let completedAt = task.completedAt {
-                            Text("أُنجزت \(completedAt.formatted(.dateTime.hour().minute().locale(AppLocale.arabic)))")
-                                .font(.caption2.weight(.medium).monospacedDigit())
-                                .foregroundStyle(AppColors.emerald)
-                                .environment(\.layoutDirection, .leftToRight)
-                        }
-                    }
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.trailing, 12)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .contextMenu {
-            let pinned = priorityPins.taskIDs.contains(task.id)
-            Button(
-                pinned ? "إزالة من أولويات اليوم" : "إضافة إلى أولويات اليوم",
-                systemImage: pinned ? "flag.slash" : "flag"
-            ) {
-                if pinned {
-                    unpinTask(task.id)
-                } else {
-                    pinTask(task.id)
-                }
-            }
-        }
-    }
-
-    private func iPhoneHabitRow(_ habit: Habit) -> some View {
-        let done = habit.isCompleted()
-        let streak = habit.currentStreak()
-        let atRisk = !done && habit.isAtRisk()
-        let displayTitle = isBusyDay ? habit.minimumText : habit.name
-        let cue = habit.cue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let identity = habit.identity.trimmingCharacters(in: .whitespacesAndNewlines)
-        let timeText = habit.reminderMinutes.map {
-            HabitReminder.formatted(minutes: $0, locale: AppLocale.arabic)
-        }
-        let showsMeta = !identity.isEmpty || streak > 0 || done || atRisk
-            || (isBusyDay && !habit.minimumVersion.isEmpty)
-
-        return HStack(alignment: .top, spacing: 8) {
-            HabitCheckControl(habit: habit, done: done)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(displayTitle)
-                        .font(.subheadline.weight(.medium))
-                        .strikethrough(done, color: AppColors.secondaryText)
-                        .foregroundStyle(done ? AppColors.secondaryText : Color.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Spacer(minLength: 6)
-
-                    if let timeText {
-                        habitTimeBadge(timeText, tint: habit.color, dimmed: done)
-                    }
-                }
-
-                if !cue.isEmpty {
-                    Label(cue, systemImage: "link")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(done ? AppColors.secondaryText : habit.color)
-                        .lineLimit(1)
-                }
-
-                if showsMeta {
-                    HStack(spacing: 8) {
-                        if !identity.isEmpty {
-                            Label(identity, systemImage: "person.fill")
-                                .font(.caption2)
-                                .foregroundStyle(AppColors.secondaryText)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if isBusyDay && !habit.minimumVersion.isEmpty {
-                            Label("مصغّرة", systemImage: "bolt.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(AppColors.luminousAmber)
-                                .lineLimit(1)
-                        }
-
-                        if streak > 0 {
-                            Label(ArabicCount.streakDays(streak), systemImage: "flame.fill")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(AppColors.luminousAmber)
-                                .lineLimit(1)
-                        }
-
-                        if done {
-                            Text("تم")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(AppColors.emerald)
-                        }
-
-                        if atRisk, let missed = habit.lastMissedScheduledDay() {
-                            Button {
-                                withAnimation(.snappy) { habit.toggle(on: missed, in: context) }
-                                try? context.save()
-                                Task { await HabitReminder.refresh(habit: habit) }
-                            } label: {
-                                Label("عوّض", systemImage: "arrow.uturn.backward")
-                                    .labelStyle(.titleAndIcon)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(AppColors.luminousAmber)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(AppColors.luminousAmber.opacity(0.14), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("تعويض \(habit.name) يوم \(Weekday.fullName(missed.weekday))")
-                        }
-                    }
-                    .lineLimit(1)
-                }
-            }
-        }
-        .padding(.trailing, 12)
-        .padding(.vertical, 5)
-        .contentShape(Rectangle())
-        .contextMenu {
-            let pinned = priorityPins.habitIDs.contains(habit.id)
-            Button(
-                pinned ? "إزالة من أولويات اليوم" : "إضافة إلى أولويات اليوم",
-                systemImage: pinned ? "flag.slash" : "flag"
-            ) {
-                if pinned {
-                    unpinHabit(habit.id)
-                } else {
-                    pinHabit(habit.id)
-                }
-            }
-        }
-    }
-
-    private func habitTimeBadge(_ text: String, tint: Color, dimmed: Bool) -> some View {
-        Label(text, systemImage: "clock")
-            .font(.caption2.weight(.semibold).monospacedDigit())
-            .foregroundStyle(dimmed ? AppColors.secondaryText : tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background((dimmed ? AppColors.secondaryText : tint).opacity(0.11), in: Capsule())
-            .environment(\.layoutDirection, .leftToRight)
-            .accessibilityLabel("الوقت \(text)")
-    }
-
-    private var quickTaskRow: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "plus.circle.fill")
-                .font(.subheadline)
-                .foregroundStyle(AppColors.electricIndigo)
-
-            TextField("أضف مهمة سريعة لليوم…", text: $quickTaskTitle)
-                .textFieldStyle(.plain)
-                .font(.subheadline)
-                .submitLabel(.done)
-                .focused($quickAddFocused)
-                .onSubmit(submitIPhoneQuickAdd)
-                .onAppear { quickAddFocused = true }
-
-            Button(action: dismissIPhoneQuickAdd) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(AppColors.secondaryText)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("إغلاق الإضافة السريعة")
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 4)
-        .padding(.vertical, 4)
-        .background(AppColors.electricIndigo.opacity(0.055))
-        .id("dashboardQuickAdd")
-    }
-
-    private func emptyZoneRow(text: String, systemImage: String, tint: Color) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(tint)
-                .frame(width: 28)
-
-            Text(text)
-                .font(.subheadline)
-                .foregroundStyle(AppColors.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 14)
-    }
-
-    private func collapsedZoneRow(text: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(tint)
-
-                Text(text)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppColors.secondaryText)
-
-                Spacer(minLength: 0)
-
-                Text("عرض")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(tint)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func zoneFooter(text: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Text(text)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tint)
-                Image(systemName: "chevron.forward")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(tint)
-            }
-            .frame(maxWidth: .infinity, minHeight: 38)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func hideDoneRow(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(AppColors.secondaryText)
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: Quick add lifecycle
-
-    private func startIPhoneQuickAdd() {
-        withAnimation(.snappy) { showsQuickAdd = true }
-        quickAddFocused = true
-    }
-
-    private func submitIPhoneQuickAdd() {
-        if quickTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            dismissIPhoneQuickAdd()
-        } else {
-            addQuickDashboardTask()
-        }
-    }
-
-    private func dismissIPhoneQuickAdd() {
-        quickAddFocused = false
-        withAnimation(.snappy) {
-            quickTaskTitle = ""
-            showsQuickAdd = false
-        }
-    }
-
-    // MARK: Goal Runway — one goal, its progress, and the next linked task
-
-    private var iPhoneGoalRunway: some View {
-        VStack(spacing: 0) {
-            executionZoneHeader(
-                title: "مسار الهدف",
-                systemImage: "target",
-                tint: AppColors.goalPlum,
-                count: activeGoals.count,
-                onShowAll: { router.select(.goals) },
-                onAdd: { sheet = .newGoal }
-            )
-
-            if let goal = nearestGoal {
-                iPhoneGoalRunwayBody(goal)
-            } else {
-                HStack(spacing: 10) {
-                    Image(systemName: goals.isEmpty ? "target" : "checkmark.seal.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AppColors.goalPlum)
-                        .frame(width: 30, height: 30)
-                        .background(AppColors.goalPlum.opacity(0.12), in: Circle())
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(goals.isEmpty ? "حدّد هدفاً طويل المدى" : "كل الأهداف مكتملة")
-                            .font(.subheadline.weight(.semibold))
-                        Text(goals.isEmpty ? "اربط مهامك بهدف لترى التقدّم هنا." : "أضف هدفاً جديداً عندما تكون جاهزاً.")
+                    if let window = fields.timeWindowLabel {
+                        Label(window, systemImage: "clock")
                             .font(.caption2)
                             .foregroundStyle(AppColors.secondaryText)
                     }
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 14)
-            }
-        }
-        .background(AppColors.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(AppColors.cardStroke, lineWidth: 1)
-        }
-    }
-
-    private func iPhoneGoalRunwayBody(_ goal: Goal) -> some View {
-        let progress = goal.progress(tasks: tasks, links: goalLinks)
-        let linkedPending = GoalLinkService.linkedTasks(for: goal, tasks: tasks, links: goalLinks)
-            .filter { !$0.isDone }
-            .sorted { $0.day < $1.day }
-        let days = goal.daysUntilTarget()
-        let tint: Color = goal.isTargetOverdue() ? AppColors.crimson : AppColors.goalPlum
-
-        return VStack(spacing: 10) {
-            Button { router.select(.goals) } label: {
-                HStack(spacing: 12) {
-                    CountdownRing(
-                        progress: progress.fraction,
-                        tint: tint,
-                        lineWidth: 5,
-                        centerValue: days.map { "\(abs($0))" } ?? "\(Int((progress.fraction * 100).rounded()))٪",
-                        centerSubtitle: days.map { _ in goal.isTargetOverdue() ? "تأخير" : "يوم" }
-                    )
-                    .frame(width: 56, height: 56)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(goal.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        HStack(spacing: 6) {
-                            if let target = goal.targetDate {
-                                DeadlinePill(
-                                    text: target.formatted(.dateTime.day().month(.abbreviated).locale(AppLocale.arabic)),
-                                    systemImage: "calendar",
-                                    tone: goal.isTargetOverdue() ? .overdue : ((days ?? 99) <= 3 ? .approaching : .normal)
-                                )
-                            }
-
-                            if progress.total > 0 {
-                                Text("\(progress.done)/\(progress.total)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(AppColors.secondaryText)
-                                    .environment(\.layoutDirection, .leftToRight)
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.forward")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if progress.total > 0 {
-                ProgressBar(fraction: progress.fraction, tint: tint, height: 4)
-            }
-
-            if let nextTask = linkedPending.first {
-                Divider().opacity(0.7)
-
-                HStack(spacing: 6) {
-                    CompletionButton(isDone: nextTask.isDone, tint: tint) {
-                        withAnimation(.snappy) { nextTask.toggle() }
-                        try? context.save()
-                    }
-
-                    Text(nextTask.title)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 0)
-
-                    Text("مهمة مرتبطة")
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
-    // MARK: Insight Grid — weekly rhythm and the deadline horizon
-
-    @ViewBuilder
-    private var iPhoneInsightGrid: some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(spacing: 10) {
-                weekRhythmTile
-                deadlinesTile
-            }
-        } else {
-            HStack(alignment: .top, spacing: 10) {
-                weekRhythmTile
-                deadlinesTile
-            }
-        }
-    }
-
-    private var weekRhythmTile: some View {
-        let summaries = last7CombinedSummaries
-        let average = weeklyCompletionPercent
-        let done = summaries.reduce(0) { $0 + $1.done }
-        let total = summaries.reduce(0) { $0 + $1.total }
-
-        return Button {
-            router.select(.habits)
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "chart.bar.fill")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(AppColors.accent)
-                    Text("إيقاع الأسبوع")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("\(average)٪")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(AppColors.accent)
-                    Image(systemName: "chevron.forward")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-
-                HStack(alignment: .bottom, spacing: 4) {
-                    ForEach(summaries) { item in
-                        let isToday = item.id == summaries.last?.id
-                        VStack(spacing: 4) {
-                            Capsule()
-                                .fill(
-                                    item.done > 0
-                                        ? AppColors.accent.opacity(max(0.35, item.fraction))
-                                        : AppColors.secondarySurface
-                                )
-                                .frame(maxWidth: .infinity)
-                                .frame(height: max(5, CGFloat(item.fraction) * 38))
-
-                            Text(Weekday.shortName(item.day.weekday).prefix(1))
-                                .font(.system(size: 9, weight: isToday ? .bold : .medium))
-                                .foregroundStyle(isToday ? AppColors.accent : AppColors.secondaryText)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                }
-                .frame(height: 52, alignment: .bottom)
-
-                Spacer(minLength: 0)
-
-                Text(total == 0 ? "لا نشاط بعد" : "\(done) من \(total) هذا الأسبوع")
-                    .font(.caption2)
-                    .foregroundStyle(AppColors.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-            .background(insightTileBackground)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(CardButtonStyle())
-        .accessibilityLabel("إيقاع الأسبوع \(average) بالمئة")
-    }
-
-    private var deadlinesTile: some View {
-        let overdue = overdueTasks.count
-        let upcoming = upcomingTasks.count
-
-        return Button {
-            router.select(.tasks)
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "calendar")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(AppColors.luminousAmber)
-                    Text("المواعيد")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.forward")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-
-                VStack(alignment: .leading, spacing: 7) {
-                    deadlineMetric(title: "متأخرة", count: overdue, tint: AppColors.crimson)
-                    deadlineMetric(title: "قادمة", count: upcoming, tint: AppColors.electricIndigo)
-                }
-
-                Spacer(minLength: 0)
-
-                if overdue == 0 && upcoming == 0 {
-                    Label("لا مواعيد معلّقة", systemImage: "checkmark.circle.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.emerald)
-                } else {
-                    Text(overdue > 0 ? "ابدأ بالأقدم أولاً" : "جدولك تحت السيطرة")
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-            .background(insightTileBackground)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(CardButtonStyle())
-        .accessibilityLabel("المواعيد: \(overdue) متأخرة، \(upcoming) قادمة")
-    }
-
-    private func deadlineMetric(title: String, count: Int, tint: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(tint.opacity(0.18))
-                .frame(width: 6, height: 6)
-
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(AppColors.secondaryText)
-
-            Spacer(minLength: 4)
-
-            Text("\(count)")
-                .font(.system(.callout, design: .rounded, weight: .bold).monospacedDigit())
-                .foregroundStyle(count > 0 ? tint : AppColors.secondaryText)
-                .contentTransition(.numericText())
-        }
-    }
-
-    private var insightTileBackground: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(AppColors.cardBackground)
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(AppColors.cardStroke, lineWidth: 1)
-            }
-    }
-
-    // MARK: Empty-state launchpad
-
-    private var iPhoneLaunchpad: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("ابدأ بثلاث لبنات")
-                    .font(AppTypography.sectionTitle)
-                Text("اختر ما تريد متابعته، وستتجمّع لوحة يومك تلقائياً.")
-                    .font(.caption)
-                    .foregroundStyle(AppColors.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
-                spacing: 10
-            ) {
-                quickStartTile(
-                    title: "مهمة",
-                    subtitle: "لليوم",
-                    systemImage: "checklist",
-                    tint: AppColors.electricIndigo
-                ) {
-                    sheet = .task
-                }
-
-                quickStartTile(
-                    title: "عادة",
-                    subtitle: "تتكرر",
-                    systemImage: "repeat",
-                    tint: AppColors.brightTeal
-                ) {
-                    sheet = .habit
-                }
-
-                quickStartTile(
-                    title: "هدف",
-                    subtitle: "طويل المدى",
-                    systemImage: "target",
-                    tint: AppColors.goalPlum
-                ) {
-                    sheet = .newGoal
-                }
-            }
-        }
-        .padding(16)
-        .background(AppColors.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(AppColors.cardStroke, lineWidth: 1)
-        }
-    }
-
-    private func quickStartTile(
-        title: String,
-        subtitle: String,
-        systemImage: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: systemImage)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(tint)
-                    .frame(width: 34, height: 34)
-                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
-            .background(tint.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(tint.opacity(0.16), lineWidth: 1)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(CardButtonStyle())
-    }
-
-    private var iPhoneHowItWorks: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("كيف تعمل اللوحة", systemImage: "sparkles")
-                .font(.headline)
-
-            howItWorksStep(
-                number: "١",
-                title: "أضف والتقط",
-                subtitle: "مهمة سريعة، عادة يومية، أو هدف طويل المدى."
-            )
-            howItWorksStep(
-                number: "٢",
-                title: "نفّذ من الأعلى",
-                subtitle: "اللوحة ترتّب الأهم أولاً وتتيح الإنجاز بلمسة."
-            )
-            howItWorksStep(
-                number: "٣",
-                title: "أغلق الحلقة",
-                subtitle: "تابع الإيقاع الأسبوعي ومسار هدفك من نفس المكان."
-            )
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(AppColors.cardStroke, lineWidth: 1)
-        }
-    }
-
-    private func howItWorksStep(number: String, title: String, subtitle: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(number)
-                .font(.caption.weight(.bold).monospacedDigit())
-                .foregroundStyle(AppColors.accent)
-                .frame(width: 24, height: 24)
-                .background(AppColors.accent.opacity(0.12), in: Circle())
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(AppColors.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    #endif
-
-    // MARK: - macOS Spatial Command Canvas
-
-    #if os(macOS)
-    private func macOSTelemetryStrip(sizeClass: MacWorkspaceSizeClass) -> some View {
-        let habitProg = habits.dailyProgress()
-        let taskProg = tasks.progress()
-        let done = habitProg.done + taskProg.done
-        let total = habitProg.total + taskProg.total
-        let fraction = total == 0 ? 0 : Double(done) / Double(total)
-        let percent = Int((fraction * 100).rounded())
-        let avgMomentum = habits.isEmpty ? 0 : habits.map { HabitSmartEngine.momentumScore(for: $0) }.reduce(0, +) / habits.count
-
-        let minTileWidth: CGFloat = sizeClass == .compact ? 220 : 200
-
-        return LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: minTileWidth), spacing: AppSpacing.md)],
-            spacing: AppSpacing.md
-        ) {
-            // 1. Unified Today Completion Ring + Quick Busy Day Toggle
-            HStack(spacing: AppSpacing.md) {
-                CountdownRing(
-                    progress: fraction,
-                    tint: (total > 0 && done == total) ? AppColors.emerald : AppColors.accent,
-                    lineWidth: 7,
-                    centerValue: "\(percent)٪"
-                )
-                .frame(width: 56, height: 56)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(Date.now, format: .dateTime.weekday(.wide).day().month(.abbreviated).locale(AppLocale.current))
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                    Text(total == 0 ? "يومك جاهز" : "\(done) / \(total) اليوم")
-                        .font(.system(.title3, design: .rounded, weight: .bold).monospacedDigit())
-                    Text(overdueTasks.isEmpty ? "إيقاع متزن" : "\(overdueTasks.count) مهام متأخرة")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(overdueTasks.isEmpty ? AppColors.accent : AppColors.crimson)
-                }
-                Spacer(minLength: 0)
-            }
-            .frame(maxHeight: .infinity)
-            .appCard(padding: 14)
-
-            // 2. Momentum Score
-            Button { router.select(.habits) } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("درجة الزخم", systemImage: "bolt.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppColors.brightTeal)
-                        Spacer()
-                        Text("\(avgMomentum)/100")
-                            .font(.system(.headline, design: .rounded, weight: .bold).monospacedDigit())
+                    if let priorityReason = fields.priorityReason {
+                        Label(priorityReason, systemImage: "arrow.up.circle")
+                            .font(.caption2)
                             .foregroundStyle(.primary)
                     }
-
-                    HStack(spacing: 4) {
-                        ForEach(0..<8, id: \.self) { idx in
-                            let threshold = Double(idx + 1) / 8.0 * 100.0
-                            Capsule()
-                                .fill(Double(avgMomentum) >= threshold - 6 ? AppColors.brightTeal : AppColors.secondarySurface)
-                                .frame(height: 6)
-                        }
-                    }
-
-                    Text(bestCurrentStreak > 0 ? "أفضل سلسلة: \(ArabicCount.streakDays(bestCurrentStreak))" : "ابدأ بسلسلة اليوم")
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-                .frame(maxHeight: .infinity, alignment: .topLeading)
-                .appCard(padding: 14)
-            }
-            .buttonStyle(CardButtonStyle())
-
-            // 3. 7-Day Rhythm Mini Bar Chart
-            Button { router.select(.habits) } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Label("إيقاع الأسبوع", systemImage: "chart.bar.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppColors.electricIndigo)
-                        Spacer()
-                        Text("\(habitProg.done)/\(habitProg.total)")
-                            .font(.caption.monospacedDigit().weight(.bold))
+                    if let invalidation = fields.invalidationCondition {
+                        Label(invalidation, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption2)
                             .foregroundStyle(AppColors.secondaryText)
                     }
-
-                    HStack(alignment: .bottom, spacing: 6) {
-                        ForEach(last7DaySummaries) { item in
-                            VStack(spacing: 2) {
-                                Capsule()
-                                    .fill(item.done > 0 ? AppColors.accent.opacity(max(0.4, item.fraction)) : AppColors.secondarySurface)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: max(5, CGFloat(item.fraction) * 26))
-                                Text(Weekday.shortName(item.day.weekday).prefix(1))
-                                    .font(.system(size: 9, weight: .medium))
-                                    .foregroundStyle(AppColors.secondaryText)
-                            }
-                        }
+                    Divider()
+                    Button {
+                        requestExecuteRecommendation(rec)
+                    } label: {
+                        Label(lifecycle == .executed ? "تم التنفيذ" : descriptor.title, systemImage: lifecycle == .executed ? "checkmark.seal.fill" : "arrow.forward.circle.fill")
+                            .frame(maxWidth: .infinity)
                     }
-                    .frame(height: 40, alignment: .bottom)
-                }
-                .frame(maxHeight: .infinity, alignment: .topLeading)
-                .appCard(padding: 14)
-            }
-            .buttonStyle(CardButtonStyle())
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(lifecycle == .executed)
 
-            // 4. Active Goals
-            Button { router.select(.goals) } label: {
-                let nearestProg = nearestGoal?.progress(tasks: tasks, links: goalLinks)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("الأهداف النشطة", systemImage: "target")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppColors.goalPlum)
-                        Spacer()
-                        Text("\(activeGoals.count)")
-                            .font(.system(.headline, design: .rounded, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                    }
-
-                    ProgressBar(fraction: nearestProg?.fraction ?? 0, tint: AppColors.goalPlum, height: 6)
-
-                    Text(nearestGoal?.title ?? "لا توجد أهداف نشطة")
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
-                }
-                .frame(maxHeight: .infinity, alignment: .topLeading)
-                .appCard(padding: 14)
-            }
-            .buttonStyle(CardButtonStyle())
-        }
-    }
-
-    @ViewBuilder
-    private func macOSAdaptiveWorkspace(sizeClass: MacWorkspaceSizeClass) -> some View {
-        let showsSleep = theme.isDashboardCardVisible(.sleep)
-        let sleepPosition = theme.dashboardCardOrder.firstIndex(of: .sleep) ?? Int.max
-        let sleepBeforeGoal = sleepPosition < (theme.dashboardCardOrder.firstIndex(of: .goalRunway) ?? 0)
-
-        switch sizeClass {
-        case .expanded:
-            // 3-Column Spatial Canvas for Large & Full-Screen Mac Windows
-            HStack(alignment: .top, spacing: AppSpacing.lg) {
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    todayTasksSection(limit: 9, allowQuickAdd: true)
-                    if theme.isDashboardCardVisible(.insights) {
-                        upcomingDeadlinesSection
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    todayHabitsSection(limit: 9)
-                    if theme.isDashboardCardVisible(.insights) {
-                        macOSWeeklyMomentumCard
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    nextBestActionBanner
-                    if showsSleep && sleepBeforeGoal {
-                        DashboardSleepSummaryCard(
-                            logs: sleepLogs,
-                            schedules: sleepSchedules,
-                            onOpenSleep: { router.select(.sleep) },
-                            onLogSleep: { sheet = .sleep }
-                        )
-                    }
-                    if theme.isDashboardCardVisible(.goalRunway) {
-                        nearestGoalSection
-                    }
-                    if gamificationEnabled {
-                        rewardSummaryCard
-                    }
-                    if showsSleep && !sleepBeforeGoal {
-                        DashboardSleepSummaryCard(
-                            logs: sleepLogs,
-                            schedules: sleepSchedules,
-                            onOpenSleep: { router.select(.sleep) },
-                            onLogSleep: { sheet = .sleep }
-                        )
-                    }
-                }
-                .frame(width: 300, alignment: .topLeading)
-            }
-
-        case .medium:
-            // 2-Column Balanced Workspace for Medium Mac Windows
-            HStack(alignment: .top, spacing: AppSpacing.lg) {
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    nextBestActionBanner
-                    todayTasksSection(limit: 7, allowQuickAdd: true)
-                    todayHabitsSection(limit: 7)
-                }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    if showsSleep && sleepBeforeGoal {
-                        DashboardSleepSummaryCard(
-                            logs: sleepLogs,
-                            schedules: sleepSchedules,
-                            onOpenSleep: { router.select(.sleep) },
-                            onLogSleep: { sheet = .sleep }
-                        )
-                    }
-                    if theme.isDashboardCardVisible(.goalRunway) {
-                        nearestGoalSection
-                    }
-                    if gamificationEnabled {
-                        rewardSummaryCard
-                    }
-                    if theme.isDashboardCardVisible(.insights) {
-                        macOSWeeklyMomentumCard
-                        upcomingDeadlinesSection
-                    }
-                    if showsSleep && !sleepBeforeGoal {
-                        DashboardSleepSummaryCard(
-                            logs: sleepLogs,
-                            schedules: sleepSchedules,
-                            onOpenSleep: { router.select(.sleep) },
-                            onLogSleep: { sheet = .sleep }
-                        )
-                    }
-                }
-                .frame(width: 300, alignment: .topLeading)
-            }
-
-        case .compact:
-            // Single-Column Fluid Stack for Compact Mac Windows
-            VStack(alignment: .leading, spacing: AppSpacing.md) {
-                ForEach(theme.visibleDashboardCards) { card in
-                    switch card {
-                    case .dayDeck:
-                        nextBestActionBanner
-                    case .priorities:
-                        EmptyView()
-                    case .execution:
-                        VStack(alignment: .leading, spacing: AppSpacing.md) {
-                            todayTasksSection(limit: 6, allowQuickAdd: true)
-                            todayHabitsSection(limit: 6)
-                        }
-                    case .goalRunway:
-                        nearestGoalSection
-                    case .finance:
-                        DashboardFinanceSummaryCard(
-                            transactions: financeTransactions,
-                            categories: financeCategories,
-                            accounts: financeAccounts,
-                            incomePatternRaw: financePatternRaw,
-                            onOpenFinance: { router.select(.finance) },
-                            onAddIncome: { sheet = .financeIncome },
-                            onAddExpense: { sheet = .financeExpense }
-                        )
-                    case .insights:
-                        VStack(alignment: .leading, spacing: AppSpacing.md) {
-                            if gamificationEnabled {
-                                rewardSummaryCard
-                            }
-                            upcomingDeadlinesSection
-                        }
-                    case .sleep:
-                        DashboardSleepSummaryCard(
-                            logs: sleepLogs,
-                            schedules: sleepSchedules,
-                            onOpenSleep: { router.select(.sleep) },
-                            onLogSleep: { sheet = .sleep }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private var macOSWeeklyMomentumCard: some View {
-        let points = last7DaySummaries
-        return VStack(alignment: .leading, spacing: AppSpacing.md) {
-            HStack {
-                Label("اتجاه الإنجاز الأسبوعي", systemImage: "chart.xyaxis.line")
-                    .font(AppTypography.rowTitle)
-                Spacer()
-                Text("آخر 7 أيام")
-                    .font(.caption)
-                    .foregroundStyle(AppColors.secondaryText)
-            }
-
-            GeometryReader { geo in
-                let w = geo.size.width
-                let h = geo.size.height
-                let coords = points.enumerated().map { idx, pt in
-                    CGPoint(
-                        x: points.count > 1 ? w * CGFloat(idx) / CGFloat(points.count - 1) : w / 2,
-                        y: h * (1 - min(max(pt.fraction, 0), 1))
-                    )
-                }
-
-                ZStack {
-                    ForEach([0.0, 0.5, 1.0], id: \.self) { level in
-                        Path { p in
-                            let y = h * (1 - level)
-                            p.move(to: CGPoint(x: 0, y: y))
-                            p.addLine(to: CGPoint(x: w, y: y))
-                        }
-                        .stroke(Color.primary.opacity(0.07), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
-                    }
-
-                    if coords.count >= 2 {
-                        Path { p in
-                            p.move(to: CGPoint(x: coords[0].x, y: h))
-                            p.addLine(to: coords[0])
-                            for c in coords.dropFirst() { p.addLine(to: c) }
-                            if let last = coords.last { p.addLine(to: CGPoint(x: last.x, y: h)) }
-                            p.closeSubpath()
-                        }
-                        .fill(
-                            LinearGradient(
-                                colors: [AppColors.accent.opacity(0.24), AppColors.accent.opacity(0.01)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-
-                        Path { p in
-                            p.move(to: coords[0])
-                            for c in coords.dropFirst() { p.addLine(to: c) }
-                        }
-                        .stroke(AppColors.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-
-                        ForEach(Array(coords.enumerated()), id: \.offset) { _, c in
-                            Circle()
-                                .fill(AppColors.cardBackground)
-                                .frame(width: 8, height: 8)
-                                .overlay { Circle().stroke(AppColors.accent, lineWidth: 2) }
-                                .position(c)
-                        }
-                    }
-                }
-            }
-            .frame(height: 116)
-
-            HStack {
-                ForEach(points) { pt in
-                    Text(Weekday.shortName(pt.day.weekday))
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .appCard()
-    }
-    #endif
-
-    // MARK: - Shared Interactive Sections
-
-    private func todayTasksSection(limit: Int, allowQuickAdd: Bool) -> some View {
-        let shown = Array(focusTasks.prefix(limit))
-        let pendingCount = focusTasks.filter { !$0.isDone }.count
-
-        return VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            HStack {
-                SectionHeader(
-                    title: "أولويات اليوم والمهام",
-                    systemImage: "checklist",
-                    tint: AppColors.electricIndigo,
-                    count: pendingCount > 0 ? pendingCount : nil
-                )
-
-                Spacer()
-
-                Button("عرض الكل") { router.select(.tasks) }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(AppColors.secondaryText)
-                    .buttonStyle(.borderless)
-            }
-
-            VStack(spacing: 0) {
-                if allowQuickAdd {
-                    HStack(spacing: AppSpacing.sm) {
-                        Image(systemName: "plus.circle.fill")
-                            .foregroundStyle(AppColors.electricIndigo)
-                            .font(.subheadline)
-                        TextField("أضف مهمة سريعة لليوم…", text: $quickTaskTitle)
-                            .textFieldStyle(.plain)
-                            .font(.subheadline)
-                            .submitLabel(.done)
-                            .onSubmit(addQuickDashboardTask)
-                        if !quickTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button("إضافة", action: addQuickDashboardTask)
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.mini)
-                        }
-                    }
-                    .padding(.horizontal, AppSpacing.md)
-                    .padding(.vertical, 10)
-
-                    if !shown.isEmpty {
-                        Divider()
-                    }
-                }
-
-                if shown.isEmpty {
-                    HStack(spacing: AppSpacing.sm) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .foregroundStyle(AppColors.emerald)
-                        Text(tasks.isEmpty ? "لا توجد مهام بعد. أضف مهمتك الأولى." : "لا مهام متبقية لليوم.")
-                            .font(.subheadline)
-                            .foregroundStyle(AppColors.secondaryText)
-                        Spacer()
-                    }
-                    .padding(AppSpacing.md)
-                } else {
-                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, task in
-                        dashboardTaskRow(task)
-                        if index < shown.count - 1 {
-                            Divider().padding(.leading, 48)
-                        }
-                    }
-
-                    if focusTasks.count > limit {
-                        Divider()
+                    if lifecycle == .pending {
                         Button {
-                            router.select(.tasks)
+                            acceptRecommendation(rec)
                         } label: {
-                            HStack {
-                                Text("عرض كل المهام (\(focusTasks.count))")
-                                    .font(.caption.weight(.semibold))
-                                Spacer()
-                                Image(systemName: "chevron.forward")
-                                    .font(.caption2)
-                            }
-                            .foregroundStyle(AppColors.accent)
-                            .padding(.horizontal, AppSpacing.md)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
+                            Label("قبول التوصية", systemImage: "hand.thumbsup")
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SecondaryButtonStyle())
                     }
+
+                    if lifecycle != .executed {
+                        Menu {
+                            ForEach(RecommendationSnoozeOption.allCases) { option in
+                                Button(option.title) {
+                                    snoozeRecommendation(rec, option: option)
+                                    inspectorSelection = nil
+                                }
+                            }
+                        } label: {
+                            Label("تأجيل التوصية", systemImage: "clock.badge.questionmark")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                    }
+
+                    Button {
+                        dismissRecommendation(rec)
+                        inspectorSelection = nil
+                    } label: {
+                        Label(isEnglish ? "Dismiss" : "تجاهل", systemImage: "xmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
                 }
+
+            case nil:
+                EmptyView()
             }
-            .appGroupedContainer()
         }
     }
 
-    private func addQuickDashboardTask() {
+    @ViewBuilder
+    private func habitInspectorBody(_ habit: Habit) -> some View {
+        let done = habit.isCompleted(on: today)
+        let isAdhkar = isAdhkarHabit(habit)
+        let streak = habit.currentStreak(today: today)
+
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            DomainBadge(
+                title: isEnglish ? "Habit" : "عادة",
+                systemImage: habit.icon,
+                tint: habit.color
+            )
+            Text(habit.name)
+                .font(AppTypography.rowTitle)
+            if streak > 0 {
+                Label(ArabicCount.streakDays(streak), systemImage: "flame.fill")
+                    .font(.caption)
+                    .foregroundStyle(AppColors.luminousAmber)
+            }
+            if !habit.cue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Label(habit.cue, systemImage: "link")
+                    .font(.caption)
+                    .foregroundStyle(habit.color)
+            }
+            Divider()
+
+            if isAdhkar && !done {
+                Button {
+                    sheet = .adhkar(habit)
+                } label: {
+                    Label(isEnglish ? "Open Adhkar Checklist" : "فتح قائمة الأذكار", systemImage: "book.pages.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+            } else {
+                Button {
+                    _ = ActivityProgressEngine.toggleHabit(habit, on: today, source: "dashboardInspector", in: context)
+                    try? context.save()
+                    Task { await HabitReminder.refresh(habit: habit) }
+                    presentationStore.invalidateAll()
+                    snapshot = buildSnapshot()
+                    inspectorSelection = nil
+                } label: {
+                    Label(
+                        done
+                            ? (isEnglish ? "Mark Incomplete" : "إلغاء الإنجاز")
+                            : (isEnglish ? "Complete Habit" : "إنجاز العادة"),
+                        systemImage: done ? "arrow.uturn.backward.circle" : "checkmark.circle.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+            }
+
+            Button {
+                sheet = .focusTimer(habit)
+            } label: {
+                Label(isEnglish ? "Focus Timer" : "مؤقت التركيز", systemImage: "timer")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(SecondaryButtonStyle())
+
+            Button {
+                router.select(.habits)
+            } label: {
+                Label(isEnglish ? "Open Habits" : "فتح العادات", systemImage: "arrow.up.right.square")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(SecondaryButtonStyle())
+        }
+    }
+    #endif
+
+    // MARK: - Shared Sections
+
+    @ViewBuilder
+    private func primaryRecommendationSection(snapshot: DashboardSnapshot) -> some View {
+        if let rec = snapshot.primaryRecommendation {
+            let descriptor = RecommendationActionService.describeAction(
+                for: rec,
+                tasks: tasks,
+                habits: habits,
+                goals: goals
+            )
+            #if os(macOS)
+            let inspectHandler: (() -> Void)? = { inspectorSelection = .recommendation(rec) }
+            #else
+            let inspectHandler: (() -> Void)? = nil
+            #endif
+            UnifiedRecommendationCard(
+                recommendation: rec,
+                lifecycleState: RecommendationStateStore.lifecycleState(for: rec),
+                actionTitle: descriptor.title,
+                onAccept: { acceptRecommendation(rec) },
+                onSnooze: { option in snoozeRecommendation(rec, option: option) },
+                onDismiss: { dismissRecommendation(rec) },
+                onInspect: inspectHandler,
+                onExecute: { requestExecuteRecommendation(rec) }
+            )
+        } else {
+            HStack(spacing: AppSpacing.sm) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppColors.emerald)
+                    .frame(width: 30, height: 30)
+                    .background(AppColors.emerald.opacity(0.12), in: Circle())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isEnglish ? "Steady Day — No Urgent Alerts" : "يوم مستقر — لا توجد تنبيهات عاجلة")
+                        .font(.subheadline.weight(.semibold))
+                    Text(isEnglish
+                         ? "Focus on your top priorities at your own pace."
+                         : "ركّز على أولوياتك بهدوء وبالوتيرة التي تناسبك.")
+                        .font(.caption2)
+                        .foregroundStyle(AppColors.secondaryText)
+                }
+                Spacer(minLength: 0)
+            }
+            .appCard(padding: AppSpacing.sm, cornerRadius: AppRadius.card)
+        }
+    }
+
+    private func glimpsesStack(snapshot: DashboardSnapshot, isCompact: Bool) -> some View {
+        let visibleCards = theme.visibleDashboardCards
+        return VStack(alignment: .leading, spacing: AppSpacing.md) {
+            ForEach(visibleCards) { card in
+                switch card {
+                case .goalRunway:
+                    DashboardGoalGlimpseCard(
+                        glimpse: snapshot.goalGlimpse,
+                        activeGoalsCount: snapshot.activeGoalsCount,
+                        maxLinkedTasks: isCompact ? 1 : 3,
+                        onOpenGoals: { router.select(.goals) },
+                        onNewGoal: { sheet = .newGoal },
+                        onToggleLinkedTask: toggleLinkedTask,
+                        onTogglePinMainGoal: togglePinMainGoal
+                    )
+                case .finance:
+                    DashboardFinanceGlimpseCard(
+                        glimpse: snapshot.financeGlimpse,
+                        onOpenFinance: { router.select(.finance) },
+                        onAddIncome: { sheet = .financeIncome },
+                        onAddExpense: { sheet = .financeExpense }
+                    )
+                case .sleep:
+                    if let sleepGlimpse = snapshot.sleepGlimpse {
+                        DashboardSleepGlimpseCard(
+                            glimpse: sleepGlimpse,
+                            onOpenSleep: { router.select(.sleep) },
+                            onLogSleep: { sheet = .sleep }
+                        )
+                    }
+                case .insights:
+                    DashboardInsightsCard(
+                        snapshot: snapshot,
+                        rewardSummary: gamificationEnabled ? rewardSummary : nil,
+                        virtualGardenEnabled: virtualGardenEnabled,
+                        isCompact: isCompact,
+                        onOpenHabits: { router.select(.habits) },
+                        onOpenTasks: { router.select(.tasks) },
+                        onOpenPlanner: { openPlanner(mode: .timeline) },
+                        onOpenAnalytics: { router.select(.analytics) },
+                        onOpenLibrary: { router.select(.library) },
+                        onOpenRewards: { showsRewardsCenter = true }
+                    )
+                case .dayDeck, .priorities, .execution:
+                    EmptyView()
+                }
+            }
+        }
+    }
+
+    private func weeklyReviewBanner(summary: String?) -> some View {
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(theme.colorIdentity.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isEnglish ? "Weekly Review Ready" : "المراجعة الأسبوعية جاهزة")
+                    .font(.caption.weight(.bold))
+                if let summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption2)
+                        .foregroundStyle(AppColors.secondaryText)
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            Button(isEnglish ? "Open" : "عرض") {
+                router.select(.analytics)
+            }
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(theme.colorIdentity.accent, in: Capsule())
+            .buttonStyle(.plain)
+        }
+        .appCard(padding: AppSpacing.sm, cornerRadius: AppRadius.card)
+    }
+
+    // MARK: - Actions & Helpers
+
+    private func buildSnapshot() -> DashboardSnapshot {
+        DashboardPresentationBuilder.build(
+            store: presentationStore,
+            habits: habits,
+            tasks: tasks,
+            goals: goals,
+            goalLinks: goalLinks,
+            taskMetas: taskMetas,
+            sleepLogs: sleepLogs,
+            sleepSchedules: sleepSchedules,
+            financeTransactions: financeTransactions,
+            financeCategories: financeCategories,
+            financeAccounts: financeAccounts,
+            financePatternRaw: financePatternRaw,
+            priorityPins: priorityPins
+        )
+    }
+
+    private func isAdhkarHabit(_ habit: Habit) -> Bool {
+        HabitSmartPersistence.profile(for: habit.id).executionMode == .adhkar
+            || AdhkarPeriod.isAdhkarHabit(name: habit.name)
+    }
+
+    private func toggleBusyDay() {
+        withAnimation(.snappy) {
+            busyDayKey = (busyDayKey == todayKey) ? "" : todayKey
+        }
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
+    }
+
+    private func handleQuickAction(_ target: QuickAddTarget) {
+        switch target {
+        case .task:
+            if snapshot?.adaptiveState == .emptyStart {
+                sheet = .task
+            } else {
+                withAnimation(.snappy) { showsQuickAddTask = true }
+            }
+        case .habit:
+            sheet = .habit
+        case .goal:
+            sheet = .newGoal
+        case .finance:
+            sheet = .financeExpense
+        case .sleep:
+            sheet = .sleep
+        case .knowledge:
+            shell.quickAddTarget = .knowledge
+        }
+    }
+
+    private func openPlanner(mode: PlannerDisplayMode) {
+        #if os(iOS)
+        shell.selectedPlanTab = (mode == .calendar) ? .calendar : .timeline
+        router.select(.planner)
+        #else
+        sheet = .planner(mode, today)
+        #endif
+    }
+
+    private func addQuickTask() {
         let trimmed = quickTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         withAnimation(.snappy) {
@@ -2710,448 +1144,232 @@ struct DashboardView: View {
             quickTaskTitle = ""
         }
         try? context.save()
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
     }
 
-    private func dashboardTaskRow(_ task: DailyTask) -> some View {
-        let linkedGoal = GoalLinkService.goal(for: task, goals: goals, links: goalLinks)
-
-        return HStack(spacing: AppSpacing.sm) {
-            CompletionButton(
-                isDone: task.isDone,
-                tint: task.isOverdue() ? AppColors.crimson : AppColors.electricIndigo
-            ) {
-                withAnimation(.snappy) { task.toggle() }
-                try? context.save()
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(task.title)
-                    .font(.subheadline.weight(.medium))
-                    .strikethrough(task.isDone, color: AppColors.secondaryText)
-                    .foregroundStyle(task.isDone ? AppColors.secondaryText : .primary)
-                    .lineLimit(1)
-
-                if task.isOverdue() || linkedGoal != nil {
-                    HStack(spacing: 6) {
-                        if task.isOverdue() {
-                            DeadlinePill(
-                                text: "متأخرة · \(task.day.formatted(.relative(presentation: .named)))",
-                                systemImage: nil,
-                                tone: .overdue
-                            )
-                        }
-                        if let linkedGoal {
-                            Label(linkedGoal.title, systemImage: "target")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(AppColors.electricIndigo)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
-            Spacer(minLength: 0)
+    private func toggleTask(_ task: DailyTask) {
+        withAnimation(.snappy) {
+            _ = ActivityProgressEngine.toggleTask(task, in: context)
+            try? context.save()
         }
-        .padding(.horizontal, AppSpacing.sm)
-        .padding(.vertical, 4)
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
     }
 
-    private func todayHabitsSection(limit: Int) -> some View {
-        let shown = Array(scheduledHabits.prefix(limit))
-        let pendingCount = scheduledHabits.filter { !$0.isCompleted() }.count
+    private func toggleLinkedTask(_ taskID: UUID) {
+        guard let task = tasks.first(where: { $0.id == taskID }) else { return }
+        toggleTask(task)
+    }
 
-        return VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            HStack {
-                SectionHeader(
-                    title: "عادات اليوم",
-                    systemImage: "checkmark.circle.fill",
-                    tint: AppColors.brightTeal,
-                    count: pendingCount > 0 ? pendingCount : nil
-                )
+    private func makeUpHabit(_ habit: Habit, on missedDay: DayKey) {
+        withAnimation(.snappy) {
+            _ = ActivityProgressEngine.markHabitCompleted(habit, on: missedDay, source: "dashboardMakeup", in: context)
+            try? context.save()
+        }
+        Task { await HabitReminder.refresh(habit: habit) }
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
+    }
 
-                Spacer()
+    private func setTaskPinned(_ taskID: UUID, pinned: Bool) {
+        var data = priorityData
+        DailyPriorityStore.setTask(taskID, pinned: pinned, in: &data)
+        withAnimation(.snappy) { priorityData = data }
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
+    }
 
-                if !scheduledHabits.isEmpty {
-                    Button {
-                        withAnimation(.snappy) {
-                            busyBinding.wrappedValue.toggle()
-                        }
-                    } label: {
-                        Label("يوم مزدحم", systemImage: isBusyDay ? "bolt.fill" : "bolt")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isBusyDay ? AppColors.luminousAmber : AppColors.secondaryText)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                isBusyDay ? AppColors.luminousAmber.opacity(0.14) : AppColors.secondarySurface,
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("وضع اليوم المزدحم")
-                    .accessibilityValue(isBusyDay ? "مفعل" : "غير مفعل")
-                }
+    private func setHabitPinned(_ habitID: UUID, pinned: Bool) {
+        var data = priorityData
+        DailyPriorityStore.setHabit(habitID, pinned: pinned, in: &data)
+        withAnimation(.snappy) { priorityData = data }
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
+    }
 
-                Button("عرض الكل") { router.select(.habits) }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(AppColors.secondaryText)
-                    .buttonStyle(.borderless)
-            }
-
-            if shown.isEmpty {
-                HStack(spacing: AppSpacing.sm) {
-                    Image(systemName: "moon.zzz.fill")
-                        .foregroundStyle(AppColors.secondaryText)
-                    Text(habits.isEmpty ? "لا توجد عادات بعد." : "لا توجد عادات مجدولة لليوم.")
-                        .font(.subheadline)
-                        .foregroundStyle(AppColors.secondaryText)
-                    Spacer()
-                }
-                .padding(AppSpacing.md)
-                .appGroupedContainer()
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, habit in
-                        dashboardHabitRow(habit)
-                        if index < shown.count - 1 {
-                            Divider().padding(.leading, 48)
-                        }
-                    }
-
-                    if scheduledHabits.count > limit {
-                        Divider()
-                        Button {
-                            router.select(.habits)
-                        } label: {
-                            HStack {
-                                Text("عرض كل العادات (\(scheduledHabits.count))")
-                                    .font(.caption.weight(.semibold))
-                                Spacer()
-                                Image(systemName: "chevron.forward")
-                                    .font(.caption2)
-                            }
-                            .foregroundStyle(AppColors.accent)
-                            .padding(.horizontal, AppSpacing.md)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .appGroupedContainer()
-            }
+    private func unpinPriorityItem(_ item: DashboardPriorityItemModel) {
+        switch item.kind {
+        case .task: setTaskPinned(item.id, pinned: false)
+        case .habit: setHabitPinned(item.id, pinned: false)
         }
     }
 
-    private func dashboardHabitRow(_ habit: Habit) -> some View {
-        let done = habit.isCompleted()
-        let streak = habit.currentStreak()
-        let atRisk = !done && habit.isAtRisk()
-        let displayTitle = isBusyDay ? habit.minimumText : habit.name
-
-        return HStack(spacing: AppSpacing.sm) {
-            HabitCheckControl(habit: habit, done: done)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(displayTitle)
-                    .font(.subheadline.weight(.medium))
-                    .strikethrough(done, color: AppColors.secondaryText)
-                    .foregroundStyle(done ? AppColors.secondaryText : .primary)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    if isBusyDay && !habit.minimumVersion.isEmpty {
-                        Text("النسخة المصغّرة")
-                            .font(.caption2)
-                            .foregroundStyle(AppColors.luminousAmber)
-                    }
-                    if streak > 0 {
-                        Label(ArabicCount.streakDays(streak), systemImage: "flame.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AppColors.luminousAmber)
-                    }
-                }
+    private func togglePriorityItem(_ item: DashboardPriorityItemModel) {
+        switch item.kind {
+        case .task:
+            if let task = tasks.first(where: { $0.id == item.id }) {
+                toggleTask(task)
             }
-
-            Spacer(minLength: 0)
-
-            if atRisk, let missed = habit.lastMissedScheduledDay() {
-                Button {
-                    withAnimation(.snappy) { habit.toggle(on: missed, in: context) }
+        case .habit:
+            if let habit = habits.first(where: { $0.id == item.id }) {
+                if isAdhkarHabit(habit) && !habit.isCompleted(on: today) {
+                    sheet = .adhkar(habit)
+                    return
+                }
+                withAnimation(.snappy) {
+                    _ = ActivityProgressEngine.toggleHabit(habit, on: today, source: "dashboardPriority", in: context)
                     try? context.save()
-                    Task { await HabitReminder.refresh(habit: habit) }
-                } label: {
-                    Text("عوّض \(Weekday.shortName(missed.weekday))")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.luminousAmber)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(AppColors.luminousAmber.opacity(0.14), in: Capsule())
                 }
-                .buttonStyle(.plain)
-            } else {
-                Image(systemName: habit.icon)
-                    .font(.caption)
-                    .foregroundStyle(habit.color)
-                    .frame(width: 26, height: 26)
-                    .background(habit.color.opacity(0.12), in: Circle())
-            }
-        }
-        .padding(.horizontal, AppSpacing.sm)
-        .padding(.vertical, 4)
-    }
-
-    private var nearestGoalSection: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            HStack {
-                SectionHeader(
-                    title: "أقرب هدف",
-                    systemImage: "target",
-                    tint: AppColors.goalPlum
-                )
-                Spacer()
-                Button("الكل") { router.select(.goals) }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(AppColors.secondaryText)
-                    .buttonStyle(.borderless)
-            }
-
-            if let goal = nearestGoal {
-                let prog = goal.progress(tasks: tasks, links: goalLinks)
-                let linkedPending = GoalLinkService.linkedTasks(for: goal, tasks: tasks, links: goalLinks)
-                    .filter { !$0.isDone }
-                    .sorted { $0.day < $1.day }
-                let days = goal.daysUntilTarget()
-                let tint: Color = goal.isTargetOverdue() ? AppColors.crimson : AppColors.goalPlum
-
-                VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                    Button { router.select(.goals) } label: {
-                        HStack(spacing: AppSpacing.sm) {
-                            CountdownRing(
-                                progress: prog.fraction,
-                                tint: tint,
-                                lineWidth: 5,
-                                centerValue: days.map { "\(abs($0))" } ?? "\(Int((prog.fraction * 100).rounded()))٪",
-                                centerSubtitle: days.map { _ in goal.isTargetOverdue() ? "تأخير" : "يوم" }
-                            )
-                            .frame(width: 50, height: 50)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(goal.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-
-                                HStack(spacing: 6) {
-                                    if let target = goal.targetDate {
-                                        DeadlinePill(
-                                            text: target.formatted(.dateTime.day().month(.abbreviated).locale(AppLocale.arabic)),
-                                            systemImage: "calendar",
-                                            tone: goal.isTargetOverdue() ? .overdue : ((days ?? 99) <= 3 ? .approaching : .normal)
-                                        )
-                                    }
-                                    if prog.total > 0 {
-                                        Text("\(prog.done)/\(prog.total)")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(AppColors.secondaryText)
-                                    }
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    if prog.total > 0 {
-                        ProgressBar(fraction: prog.fraction, tint: tint, height: 5)
-                    }
-
-                    if !linkedPending.isEmpty {
-                        Divider()
-                        ForEach(linkedPending.prefix(3)) { task in
-                            HStack(spacing: 6) {
-                                CompletionButton(isDone: task.isDone, tint: tint) {
-                                    withAnimation(.snappy) { task.toggle() }
-                                    try? context.save()
-                                }
-                                .scaleEffect(0.82)
-                                .frame(width: 28, height: 28)
-
-                                Text(task.title)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                        }
-                    }
-                }
-                .appCard(padding: 12)
-            } else {
-                HStack {
-                    Text(goals.isEmpty ? "حدّد هدفاً لمتابعته هنا." : "كل الأهداف مكتملة!")
-                        .font(.caption)
-                        .foregroundStyle(AppColors.secondaryText)
-                    Spacer()
-                    Button("جديد") { sheet = .newGoal }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.borderless)
-                }
-                .padding(AppSpacing.md)
-                .appGroupedContainer()
+                Task { await HabitReminder.refresh(habit: habit) }
+                presentationStore.invalidateAll()
+                snapshot = buildSnapshot()
             }
         }
     }
 
-    #if os(macOS)
-    private var upcomingDeadlinesSection: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            SectionHeader(
-                title: "المواعيد القادمة",
-                systemImage: "calendar",
-                tint: AppColors.signalTeal
+    private func openPriorityDestination(_ item: DashboardPriorityItemModel) {
+        switch item.kind {
+        case .task: router.select(.tasks)
+        case .habit: router.select(.habits)
+        }
+    }
+
+    private func togglePinMainGoal(_ goalID: UUID, pin: Bool) {
+        withAnimation(.snappy) {
+            pinnedMainGoalIDRaw = pin ? goalID.uuidString : ""
+        }
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
+    }
+
+    private func saveEveningReviewSnapshot(note: String, suggestion: String?, snapshot currentSnapshot: DashboardSnapshot) {
+        let autoSummary = isEnglish
+            ? "Completed \(currentSnapshot.taskProgress.done)/\(currentSnapshot.taskProgress.total) tasks and \(currentSnapshot.habitProgress.done)/\(currentSnapshot.habitProgress.total) habits."
+            : "تم إنجاز \(currentSnapshot.taskProgress.done)/\(currentSnapshot.taskProgress.total) مهام و\(currentSnapshot.habitProgress.done)/\(currentSnapshot.habitProgress.total) عادات."
+        EveningReviewStore.upsert(
+            dayKey: currentSnapshot.dayKey.rawValue,
+            tasksDone: currentSnapshot.taskProgress.done,
+            tasksTotal: currentSnapshot.taskProgress.total,
+            habitsDone: currentSnapshot.habitProgress.done,
+            habitsTotal: currentSnapshot.habitProgress.total,
+            autoSummary: autoSummary,
+            userReflectionNote: note,
+            tomorrowSuggestion: suggestion
+        )
+        withAnimation(.snappy) {
+            eveningReviewVersion += 1
+        }
+        self.snapshot = buildSnapshot()
+    }
+
+    private func deferTaskToTomorrow(_ candidate: DashboardDeferralCandidate) {
+        guard let task = tasks.first(where: { $0.id == candidate.id }) else { return }
+        withAnimation(.snappy) {
+            task.day = candidate.suggestedDay.date(in: Calendar.gregorian().timeZone)
+            try? context.save()
+        }
+        presentationStore.invalidateAll()
+        snapshot = buildSnapshot()
+    }
+
+    private func acceptRecommendation(_ rec: UnifiedRecommendation) {
+        withAnimation(.snappy) {
+            RecommendationStateStore.accept(rec)
+            recommendationActionVersion += 1
+        }
+        snapshot = buildSnapshot()
+    }
+
+    private func snoozeRecommendation(_ rec: UnifiedRecommendation, option: RecommendationSnoozeOption) {
+        withAnimation(.snappy) {
+            RecommendationStateStore.snooze(rec, option: option)
+            recommendationActionVersion += 1
+        }
+        snapshot = buildSnapshot()
+    }
+
+    private func dismissRecommendation(_ rec: UnifiedRecommendation) {
+        withAnimation(.snappy) {
+            RecommendationStateStore.dismiss(rec)
+            dismissalVersion += 1
+            recommendationActionVersion += 1
+        }
+        snapshot = buildSnapshot()
+    }
+
+    private func requestExecuteRecommendation(_ rec: UnifiedRecommendation) {
+        let descriptor = RecommendationActionService.describeAction(
+            for: rec,
+            tasks: tasks,
+            habits: habits,
+            goals: goals
+        )
+        if descriptor.requiresConfirmation {
+            pendingRecommendationConfirmation = PendingRecommendationConfirmation(
+                recommendation: rec,
+                descriptor: descriptor
             )
-
-            if upcomingTasks.isEmpty {
-                Text("لا توجد مهام مجدولة للأيام القادمة.")
-                    .font(.caption)
-                    .foregroundStyle(AppColors.secondaryText)
-                    .padding(AppSpacing.md)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .appGroupedContainer()
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(upcomingTasks.prefix(5).enumerated()), id: \.element.id) { index, task in
-                        HStack {
-                            Text(task.title)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Spacer()
-                            Text(task.day.formatted(.relative(presentation: .named)))
-                                .font(.caption2)
-                                .foregroundStyle(AppColors.secondaryText)
-                        }
-                        .padding(.horizontal, AppSpacing.md)
-                        .padding(.vertical, 9)
-
-                        if index < min(upcomingTasks.count, 5) - 1 {
-                            Divider()
-                        }
-                    }
-                }
-                .appGroupedContainer()
-            }
+        } else {
+            commitRecommendationAction(rec)
         }
     }
-    #endif
 
-    private var rewardSummaryCard: some View {
-        let summary = rewardSummary
-        let unlockedCount = summary.badges.filter(\.isUnlocked).count
-
-        return Button {
-            showsRewardsCenter = true
-        } label: {
-            HStack(spacing: AppSpacing.md) {
-                ZStack {
-                    Circle()
-                        .fill(AppColors.electricIndigo.opacity(0.14))
-                        .frame(width: 40, height: 40)
-                    Text("\(summary.level.level)")
-                        .font(.system(.headline, design: .rounded, weight: .bold).monospacedDigit())
-                        .foregroundStyle(AppColors.electricIndigo)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("المستوى \(summary.level.level) · \(summary.level.title)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text("\(summary.totalXP) XP")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(AppColors.electricIndigo)
-                    }
-
-                    ProgressBar(fraction: summary.level.progressFraction, tint: AppColors.electricIndigo, height: 5)
-
-                    HStack(spacing: 8) {
-                        Label("\(unlockedCount)/\(summary.badges.count) شارات", systemImage: "rosette")
-                        if virtualGardenEnabled {
-                            Label(summary.gardenStage.title, systemImage: summary.gardenStage.systemImage)
-                                .foregroundStyle(AppColors.emerald)
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(AppColors.secondaryText)
-                }
+    private func commitRecommendationAction(_ rec: UnifiedRecommendation) {
+        let outcome = RecommendationActionService.execute(
+            rec,
+            tasks: tasks,
+            habits: habits,
+            goals: goals,
+            context: context
+        )
+        switch outcome {
+        case .executed(let undoToken):
+            withAnimation(.snappy) {
+                recommendationUndoToken = undoToken
+                recommendationActionVersion += 1
+                presentationStore.invalidateAll()
             }
-            .appCard(padding: 12)
+            snapshot = buildSnapshot()
+        case .navigate(let destination):
+            navigateToRecommendationDestination(destination)
+        case .alreadyExecuted, .targetUnavailable:
+            break
         }
-        .buttonStyle(CardButtonStyle())
     }
 
-    private var nextBestActionBanner: some View {
-        let action = HabitSmartEngine.nextBestAction(habits: habits, tasks: tasks)
-        let tint = HabitColor(rawValue: action.tintName)?.color ?? AppColors.accent
-
-        return Button {
-            switch action.kind {
-            case .atRiskHabit, .pendingToday: router.select(.habits)
-            case .overdueTasks: router.select(.tasks)
-            case .activeRoutine: router.select(.goals)
-            case .allDone: break
-            }
-        } label: {
-            HStack(spacing: AppSpacing.sm) {
-                Image(systemName: action.systemImage)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 32, height: 32)
-                    .background(tint.opacity(0.14), in: Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(action.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(action.subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-
-                if action.kind != .allDone {
-                    Image(systemName: "chevron.forward")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.secondaryText)
-                }
-            }
-            .padding(11)
-            .appGroupedContainer()
+    private func undoRecommendationAction(_ token: RecommendationUndoToken) {
+        RecommendationActionService.undo(token, goals: goals, context: context)
+        withAnimation(.snappy) {
+            recommendationUndoToken = nil
+            recommendationActionVersion += 1
+            presentationStore.invalidateAll()
         }
-        .buttonStyle(.plain)
+        snapshot = buildSnapshot()
     }
 
-    private var getStartedCard: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.sm) {
-            Label("ابدأ يومك الأول", systemImage: "sparkles")
-                .font(AppTypography.rowTitle)
-
-            Text("أضف عادة يومية أو مهمة أو هدفاً، وستظهر هنا كلوحة قيادة موحدة ليومك.")
-                .font(.subheadline)
-                .foregroundStyle(AppColors.secondaryText)
-
-            HStack(spacing: AppSpacing.sm) {
-                Button("إضافة مهمة") { sheet = .task }
-                    .buttonStyle(PrimaryButtonStyle())
-                Button("إضافة عادة") { sheet = .habit }
-                    .buttonStyle(SecondaryButtonStyle())
-            }
-            .padding(.top, AppSpacing.xs)
+    private func navigateToRecommendationDestination(_ destination: RecommendationNavigationDestination) {
+        switch destination {
+        case .habits: router.select(.habits)
+        case .goals: router.select(.goals)
+        case .planner: openPlanner(mode: .timeline)
+        case .analytics: router.select(.analytics)
+        case .sleep: router.select(.sleep)
         }
-        .appCard()
+    }
+
+    private func iconForRecommendation(_ rec: UnifiedRecommendation) -> String {
+        switch rec.category {
+        case .habit:    return "repeat"
+        case .recovery: return "heart.circle.fill"
+        case .goal:     return "target"
+        case .planning: return "calendar.day.timeline.left"
+        case .review:   return "sparkles"
+        case .sleep:    return "moon.stars.fill"
+        case .workload: return "bolt.fill"
+        }
+    }
+
+    private func tintForRecommendation(_ rec: UnifiedRecommendation) -> Color {
+        switch rec.category {
+        case .habit:    return DesignTokens.DomainColor.habits.color
+        case .recovery: return AppColors.luminousAmber
+        case .goal:     return DesignTokens.DomainColor.goals.color
+        case .planning: return DesignTokens.DomainColor.planner.color
+        case .review:   return DesignTokens.DomainColor.analytics.color
+        case .sleep:    return DesignTokens.DomainColor.sleep.color
+        case .workload: return AppColors.luminousAmber
+        }
     }
 }
 
@@ -3159,47 +1377,3 @@ extension Notification.Name {
     /// يُرسل من قائمة (+) العائمة لفتح حقل المهمة السريعة في الرئيسية.
     static let dashboardQuickTaskRequested = Notification.Name("dashboardQuickTaskRequested")
 }
-
-// MARK: - iPhone chrome (glass island instead of the system navigation bar)
-
-private extension View {
-    @ViewBuilder
-    func dashboardChrome<Island: View>(island: Island) -> some View {
-        #if os(iOS)
-        self
-            .toolbar(.hidden, for: .navigationBar)
-            .overlay(alignment: .top) { island }
-        #else
-        self
-        #endif
-    }
-
-    @ViewBuilder
-    func dashboardTopInset() -> some View {
-        #if os(iOS)
-        self.contentMargins(.top, 56, for: .scrollContent)
-        #else
-        self
-        #endif
-    }
-}
-
-#if os(iOS)
-private struct DashboardGlassSurface<S: InsettableShape>: ViewModifier {
-    let shape: S
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular, in: shape)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay {
-                    shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
-                }
-        }
-    }
-}
-#endif

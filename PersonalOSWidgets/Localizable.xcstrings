@@ -1,0 +1,119 @@
+{
+  "sourceLanguage" : "ar",
+  "strings" : {
+    "%lld" : {
+
+    },
+    "%lld/%lld" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld/%2$lld"
+          }
+        }
+      }
+    },
+    "أقرب هدف ونسبة تقدّمه والأيام المتبقية." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your nearest goal, progress ring, and days remaining."
+          }
+        }
+      }
+    },
+    "أهم مهام اليوم وعداد المهام المتأخرة." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Today's top tasks and overdue counter."
+          }
+        }
+      }
+    },
+    "الأذكار" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adhkar"
+          }
+        }
+      }
+    },
+    "تقدّم الأهداف" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Goal Progress"
+          }
+        }
+      }
+    },
+    "تقدّم القراءة" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading Progress"
+          }
+        }
+      }
+    },
+    "تقدّم اليوم" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Today's Progress"
+          }
+        }
+      }
+    },
+    "حالة جلسة الأذكار المناسبة للوقت ونسبة إنجازها." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Current adhkar session status and completion percentage."
+          }
+        }
+      }
+    },
+    "كتابك الحالي وصفحتك وتقدّم هدف اليوم." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your current book, page progress, and today's goal."
+          }
+        }
+      }
+    },
+    "مهام اليوم" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Today's Tasks"
+          }
+        }
+      }
+    },
+    "نسبة إنجاز عاداتك ومهامك اليوم." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completion rate of your habits and tasks today."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

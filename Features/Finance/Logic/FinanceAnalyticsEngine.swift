@@ -129,6 +129,8 @@ nonisolated struct MonthlyFinancialSummary: Equatable, Sendable {
     let confirmedIncome: Double
     let expectedIncome: Double
     let estimatedIncome: Double
+    /// المصروفات المتوقعة (غير المؤكدة) — لا تدخل في `totalExpenses` ولا في صافي التدفق.
+    let expectedExpenses: Double
     let totalExpenses: Double
     let netCashFlow: Double
     let totalTransfers: Double
@@ -210,10 +212,15 @@ nonisolated enum FinanceAnalyticsEngine {
         let expectedIncome = expectedIncomes.reduce(0) { $0 + $1.amount }
         let estimatedIncome = estimatedIncomes.reduce(0) { $0 + $1.amount }
 
-        let expenses = monthTxs.filter { $0.type == .expense }
+        let expenses = monthTxs.filter { $0.type == .expense && $0.status == .confirmed }
         let totalExpenses = expenses.reduce(0) { $0 + $1.amount }
+        // المصروفات المتوقعة تُعرض منفصلة ولا تؤثر في الإجماليات الفعلية.
+        let expectedExpenses = monthTxs
+            .filter { $0.type == .expense && $0.status == .expected }
+            .reduce(0) { $0 + $1.amount }
 
-        let transfers = monthTxs.filter { $0.type == .transfer }
+        // التحويلات المؤكدة فقط تظهر في الإجماليات.
+        let transfers = monthTxs.filter { $0.type == .transfer && $0.status == .confirmed }
         let totalTransfers = transfers.reduce(0) { $0 + $1.amount }
         let savingsTransfers = transfers
             .filter { tx in
@@ -351,7 +358,7 @@ nonisolated enum FinanceAnalyticsEngine {
             .filter { $0.type == .income && $0.status == .confirmed }
             .reduce(0) { $0 + $1.amount }
         let prevExpenses = prevMonthTxs
-            .filter { $0.type == .expense }
+            .filter { $0.type == .expense && $0.status == .confirmed }
             .reduce(0) { $0 + $1.amount }
 
         let incomeChange = prevIncome > 0 ? ((confirmedIncome - prevIncome) / prevIncome) * 100.0 : nil
@@ -381,6 +388,7 @@ nonisolated enum FinanceAnalyticsEngine {
             confirmedIncome: confirmedIncome,
             expectedIncome: expectedIncome,
             estimatedIncome: estimatedIncome,
+            expectedExpenses: expectedExpenses,
             totalExpenses: totalExpenses,
             netCashFlow: confirmedIncome - totalExpenses,
             totalTransfers: totalTransfers,
@@ -441,6 +449,8 @@ nonisolated enum FinanceAnalyticsEngine {
         incomePattern: IncomePattern,
         isEnglish: Bool = AppLanguage.current() == .english
     ) -> [FinanceInsightItem] {
+        let nonTransferCount = transactions.filter { $0.type != .transfer }.count
+        guard nonTransferCount >= 5 else { return [] }
         var items: [FinanceInsightItem] = []
 
         // 1. مقارنة الدخل مع الشهر السابق
@@ -564,5 +574,167 @@ nonisolated enum FinanceAnalyticsEngine {
         formatterLock.unlock()
 
         return code.isEmpty ? numberText : "\(numberText) \(code)"
+    }
+
+    static func formattedAmountOrMasked(_ value: Double, hidden: Bool, currencyCode: String? = nil) -> String {
+        if hidden { return "••••" }
+        return formattedAmount(value, currencyCode: currencyCode)
+    }
+
+    /// الميزانية اليومية المتاحة للإنفاق حتى نهاية الشهر بناءً على الرصيد السائل والالتزامات غير المدفوعة.
+    static func dailySpendableBudget(
+        liquidBalance: Double,
+        unpaidObligations: Double,
+        now: Date = .now,
+        calendar: Calendar = .gregorian()
+    ) -> (dailyAmount: Double, remainingDays: Int, availableTotal: Double) {
+        let month = FinanceMonthKey.from(date: now, calendar: calendar)
+        let totalDays = month.dayCount(calendar: calendar)
+        let currentDay = calendar.component(.day, from: now)
+        let remainingDays = max(1, totalDays - currentDay + 1)
+        let availableTotal = liquidBalance - unpaidObligations
+        let dailyAmount = availableTotal / Double(remainingDays)
+        return (dailyAmount, remainingDays, availableTotal)
+    }
+
+    /// نطاق الدخل الشهري المتوقع (يظهر فقط عند توفر 14 يوماً مسجلاً فأكثر).
+    static func expectedMonthlyIncomeRange(
+        transactions: [FinanceTransactionSnapshot],
+        dayStatuses: [FinanceDayStatusSnapshot],
+        month: FinanceMonthKey,
+        calendar: Calendar = .gregorian()
+    ) -> (low: Double, high: Double, loggedDaysCount: Int)? {
+        let monthTxs = transactions.filter { month.contains($0.date, calendar: calendar) && $0.type == .income && $0.status == .confirmed }
+        let incomeByDay = Dictionary(grouping: monthTxs, by: \.dayKey)
+        let monthPrefix = month.id
+        let statusDays = Set(dayStatuses.filter { $0.dayKey.hasPrefix(monthPrefix) && $0.status != .notRecorded }.map(\.dayKey))
+        let loggedDays = Set(incomeByDay.keys).union(statusDays)
+        guard loggedDays.count >= 14 else { return nil }
+
+        let dailyTotals = loggedDays.map { key in
+            (incomeByDay[key] ?? []).reduce(0.0) { $0 + $1.amount }
+        }.sorted()
+
+        let count = dailyTotals.count
+        let p25 = dailyTotals[max(0, Int(Double(count - 1) * 0.25))]
+        let p75 = dailyTotals[min(count - 1, Int(Double(count - 1) * 0.75))]
+        let currentTotal = monthTxs.reduce(0.0) { $0 + $1.amount }
+        let remainingDays = max(0, month.dayCount(calendar: calendar) - loggedDays.count)
+
+        let low = currentTotal + p25 * Double(remainingDays)
+        let high = currentTotal + p75 * Double(remainingDays)
+        return (min(low, high), max(low, high), loggedDays.count)
+    }
+
+    // MARK: - F7: التقارير والتصدير (CSV ومقارنة 3 أشهر وملخص الالتزامات)
+
+    struct FinanceObligationsReportSummary: Equatable, Sendable {
+        let paidCount: Int
+        let paidTotal: Double
+        let overdueCount: Int
+        let overdueTotal: Double
+        let upcomingCount: Int
+        let upcomingTotal: Double
+    }
+
+    static func summarizeObligations(
+        _ obligations: [FinanceObligation],
+        now: Date = .now,
+        calendar: Calendar = .gregorian()
+    ) -> FinanceObligationsReportSummary {
+        let todayStart = calendar.startOfDay(for: now)
+        let thirtyDaysAgo = calendar.date(byAdding: .day, value: -30, to: todayStart) ?? todayStart
+
+        let paidRecent = obligations.filter { $0.isPaid && $0.dueDate >= thirtyDaysAgo }
+        let unpaid = obligations.filter { !$0.isPaid }
+        let overdue = unpaid.filter { calendar.startOfDay(for: $0.dueDate) < todayStart }
+        let upcoming = unpaid.filter { calendar.startOfDay(for: $0.dueDate) >= todayStart }
+
+        return FinanceObligationsReportSummary(
+            paidCount: paidRecent.count,
+            paidTotal: paidRecent.reduce(0) { $0 + $1.amount },
+            overdueCount: overdue.count,
+            overdueTotal: overdue.reduce(0) { $0 + $1.amount },
+            upcomingCount: upcoming.count,
+            upcomingTotal: upcoming.reduce(0) { $0 + $1.amount }
+        )
+    }
+
+    /// مقارنة 3 أشهر متتالية (الأقدم ← الأحدث، ينتهي بـ `month`).
+    static func compareThreeMonths(
+        endingAt month: FinanceMonthKey,
+        transactions: [FinanceTransactionSnapshot],
+        categories: [FinanceCategorySnapshot],
+        dayStatuses: [FinanceDayStatusSnapshot] = [],
+        budgets: [FinanceBudgetSnapshot] = [],
+        obligations: [FinanceObligationSnapshot] = [],
+        savingsAccountIDs: Set<UUID> = [],
+        incomePattern: IncomePattern = .variableDaily,
+        calendar: Calendar = .gregorian()
+    ) -> [MonthlyFinancialSummary] {
+        [-2, -1, 0].map { offset in
+            let target = month.addingMonths(offset, calendar: calendar)
+            return summarizeMonth(
+                target,
+                transactions: transactions,
+                categories: categories,
+                dayStatuses: dayStatuses,
+                budgets: budgets,
+                obligations: obligations,
+                savingsAccountIDs: savingsAccountIDs,
+                incomePattern: incomePattern,
+                calendar: calendar
+            )
+        }
+    }
+
+    /// تصدير المعاملات إلى نص CSV متوافق مع Excel (UTF-8 مع BOM).
+    static func exportCSV(
+        transactions: [FinanceTransaction],
+        categories: [FinanceCategory],
+        accounts: [FinanceAccount],
+        isEnglish: Bool = AppLanguage.current() == .english
+    ) -> String {
+        let categoryByID = Dictionary(categories.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let accountByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let header = isEnglish
+            ? ["Date", "Title", "Type", "Status", "Amount", "Category", "Account", "Target Account", "Notes"]
+            : ["التاريخ", "العنوان", "النوع", "الحالة", "المبلغ", "التصنيف", "الحساب", "الحساب المستهدف", "ملاحظات"]
+
+        var lines: [String] = [header.map(csvEscaped).joined(separator: ",")]
+
+        let sorted = transactions.sorted { $0.date > $1.date }
+        for tx in sorted {
+            let dateString = tx.dayKey.isEmpty
+                ? DayKey(date: tx.date, timeZone: Calendar.gregorian().timeZone).rawValue
+                : tx.dayKey
+            let categoryName = tx.categoryID.flatMap { categoryByID[$0]?.displayName } ?? ""
+            let accountName = tx.accountID.flatMap { accountByID[$0]?.name } ?? ""
+            let targetName = tx.targetAccountID.flatMap { accountByID[$0]?.name } ?? ""
+            let amountString = String(format: "%.2f", tx.amount)
+
+            let row = [
+                dateString,
+                tx.title,
+                tx.type.title,
+                tx.status.title,
+                amountString,
+                categoryName,
+                accountName,
+                targetName,
+                tx.notes
+            ]
+            lines.append(row.map(csvEscaped).joined(separator: ","))
+        }
+
+        // إضافة UTF-8 BOM لضمان عرض العربية بشكل صحيح في Excel.
+        return "\u{FEFF}" + lines.joined(separator: "\r\n")
+    }
+
+    private static func csvEscaped(_ field: String) -> String {
+        let needsQuotes = field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+        let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
+        return needsQuotes ? "\"\(escaped)\"" : escaped
     }
 }

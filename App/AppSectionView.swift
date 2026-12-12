@@ -12,12 +12,17 @@ struct AppSectionView: View {
     @ViewBuilder
     var body: some View {
         switch section {
-        case .dashboard: DashboardView()
-        case .tasks:     DailyTasksView()
-        case .habits:    HabitsView()
-        case .finance:   FinanceView()
-        case .sleep:     SleepView()
-        case .goals:     GoalsView()
+        case .dashboard:   DashboardView()
+        case .planner:     DailyPlannerView()
+        case .tasks:       DailyTasksView()
+        case .habits:      HabitsView()
+        case .goals:       GoalsView()
+        case .analytics:   AnalyticsCenterView()
+        case .sleep:       SleepView()
+        case .finance:     FinanceView()
+        case .library:     MyLibraryView()
+        case .wellbeing:   WellbeingCenterView()
+        case .collections: CollectionsView()
         }
     }
 }

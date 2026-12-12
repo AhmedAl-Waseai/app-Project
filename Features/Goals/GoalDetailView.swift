@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+public import Combine
 
 /// تفاصيل الهدف: حلقة تقدّم، هدف قابل للقياس، معالم، عادات ومهام مرتبطة، وسجل الهدف.
 struct GoalDetailView: View {
@@ -11,10 +12,21 @@ struct GoalDetailView: View {
     @Query(sort: \Habit.createdAt) private var habits: [Habit]
     @Query private var links: [GoalTaskLink]
 
+    @AppStorage(AppSettingsKeys.pinnedMainGoalID) private var pinnedMainGoalIDRaw = ""
     @State private var showsTaskPicker = false
     @State private var showsEditor = false
+    @State private var showsFocusTimer = false
+    @State private var showsReflectionSheet = false
+
+    private var isPinnedMainGoal: Bool {
+        pinnedMainGoalIDRaw == goal.id.uuidString
+    }
     @State private var newMilestoneTitle = ""
     @State private var extended: GoalExtendedData = GoalExtendedData()
+    @State private var weights: GoalSignalWeights = .default
+    @State private var presentationStore = IntelligencePresentationStore()
+    @State private var recommendationVersion = 0
+    @State private var pendingRecommendationConfirmation: GoalRecommendationConfirmation?
 
     private var linkedTasks: [DailyTask] {
         GoalLinkService.linkedTasks(for: goal, tasks: tasks, links: links)
@@ -25,13 +37,46 @@ struct GoalDetailView: View {
         habits.filter { extended.linkedHabitIDs.contains($0.id) }
     }
 
-    private var combinedFraction: Double {
-        GoalSmartEngine.combinedFraction(
+    private var goalPresentation: GoalPresentation {
+        presentationStore.goalPresentation(
             for: goal,
+            allGoals: [goal],
             tasks: tasks,
             links: links,
             habits: habits,
             extended: extended
+        )
+    }
+
+    private var visibleGoalRecommendations: [UnifiedRecommendation] {
+        _ = recommendationVersion
+        return Array(
+            RecommendationStateStore.filterVisible(
+                goalPresentation.recommendations,
+                validEntityIDs: [goal.id]
+            ).prefix(2)
+        )
+    }
+
+    private var combinedFraction: Double {
+        GoalIntelligenceEngine.weightedFraction(
+            for: goal,
+            tasks: tasks,
+            links: links,
+            habits: habits,
+            extended: extended,
+            weights: weights
+        )
+    }
+
+    private var forecast: GoalCompletionForecast {
+        GoalIntelligenceEngine.forecast(
+            for: goal,
+            tasks: tasks,
+            links: links,
+            habits: habits,
+            extended: extended,
+            weights: weights
         )
     }
 
@@ -58,9 +103,10 @@ struct GoalDetailView: View {
                     if sizeClass == .compact {
                         VStack(alignment: .leading, spacing: AppSpacing.lg) {
                             heroHeader.appCard()
+                            forecastCard
+                            if !visibleGoalRecommendations.isEmpty { goalRecommendationsCard }
                             if let target = extended.target { measurableCard(target) }
                             milestonesCard
-                            if !linkedHabits.isEmpty { linkedHabitsCard }
                             tasksTimelineCard
                             if !extended.history.isEmpty { historyCard }
                         }
@@ -69,13 +115,14 @@ struct GoalDetailView: View {
                         HStack(alignment: .top, spacing: AppSpacing.lg) {
                             VStack(alignment: .leading, spacing: AppSpacing.lg) {
                                 heroHeader.appCard()
+                                forecastCard
+                                if !visibleGoalRecommendations.isEmpty { goalRecommendationsCard }
                                 if let target = extended.target { measurableCard(target) }
                                 milestonesCard
                             }
                             .frame(maxWidth: .infinity, alignment: .topLeading)
 
                             VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                                if !linkedHabits.isEmpty { linkedHabitsCard }
                                 tasksTimelineCard
                                 if !extended.history.isEmpty { historyCard }
                             }
@@ -93,15 +140,17 @@ struct GoalDetailView: View {
                         .listRowBackground(AppColors.cardBackground)
                 }
 
+                forecastSection
+
+                if !visibleGoalRecommendations.isEmpty {
+                    goalRecommendationsSection
+                }
+
                 if let target = extended.target {
                     measurableTargetSection(target)
                 }
 
                 milestonesSection
-
-                if !linkedHabits.isEmpty {
-                    linkedHabitsSection
-                }
 
                 tasksTimelineSection
 
@@ -124,6 +173,15 @@ struct GoalDetailView: View {
                     Button("ربط مهام", systemImage: "link") {
                         showsTaskPicker = true
                     }
+                    Button(
+                        isPinnedMainGoal ? "إلغاء التثبيت كهدف رئيسي" : "تثبيت كهدف رئيسي",
+                        systemImage: isPinnedMainGoal ? "pin.slash.fill" : "pin.fill"
+                    ) {
+                        pinnedMainGoalIDRaw = isPinnedMainGoal ? "" : goal.id.uuidString
+                    }
+                    Button("تسجيل سبب التعثر / التأجيل", systemImage: "text.bubble") {
+                        showsReflectionSheet = true
+                    }
                     Button("تعديل الهدف", systemImage: "pencil") {
                         showsEditor = true
                     }
@@ -144,7 +202,51 @@ struct GoalDetailView: View {
         .sheet(isPresented: $showsEditor, onDismiss: reloadExtended) {
             GoalEditorView(goal: goal)
         }
+        .sheet(isPresented: $showsReflectionSheet) {
+            ExecutionReflectionSheet(
+                entityID: goal.id,
+                entityTitle: goal.title,
+                domain: .goal,
+                dayKey: DayKey.today(calendar: .gregorian()).rawValue,
+                initialState: .deferred
+            )
+            .appSheetPresentation()
+        }
+        .sheet(isPresented: $showsFocusTimer) {
+            GoalCourseTimerSheet(goalTitle: goal.title, unit: extended.target?.unit ?? "") { minutes, incrementOne in
+                if incrementOne {
+                    adjustTarget(by: 1)
+                }
+                GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
+                    ext.history.insert(GoalHistoryEvent(title: "جلسة تركيز على الهدف (\(minutes) دقيقة)"), at: 0)
+                }
+                reloadExtended()
+            }
+            .appSheetPresentation()
+        }
         .onAppear(perform: reloadExtended)
+        .confirmationDialog(
+            "تأكيد الإجراء",
+            isPresented: Binding(
+                get: { pendingRecommendationConfirmation != nil },
+                set: { if !$0 { pendingRecommendationConfirmation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingRecommendationConfirmation {
+                Button(pending.descriptor.title) {
+                    commitGoalRecommendation(pending.recommendation)
+                    pendingRecommendationConfirmation = nil
+                }
+                Button("إلغاء", role: .cancel) {
+                    pendingRecommendationConfirmation = nil
+                }
+            }
+        } message: {
+            if let pending = pendingRecommendationConfirmation, let impact = pending.descriptor.impactSummary {
+                Text(impact)
+            }
+        }
     }
 
     private var heroHeader: some View {
@@ -212,6 +314,13 @@ struct GoalDetailView: View {
                 }
                 Spacer(minLength: AppSpacing.sm)
                 HStack(spacing: 6) {
+                    Button { showsFocusTimer = true } label: {
+                        Image(systemName: "timer")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(accentTint)
+                            .frame(width: 28, height: 28)
+                            .background(accentTint.opacity(0.14), in: Circle())
+                    }.buttonStyle(.plain)
                     Button { adjustTarget(by: -1) } label: {
                         Image(systemName: "minus.circle.fill").font(.title3).foregroundStyle(AppColors.secondaryText)
                     }.buttonStyle(.plain)
@@ -349,6 +458,74 @@ struct GoalDetailView: View {
     }
     #endif
 
+    #if os(macOS)
+    private var forecastCard: some View {
+        forecastContent
+            .appCard()
+    }
+    #endif
+
+    private var forecastSection: some View {
+        Section {
+            forecastContent
+                .listRowBackground(AppColors.cardBackground)
+        } header: {
+            SectionHeader(title: "توقّع الإنجاز والأوزان", systemImage: forecast.paceStatus.systemImage, tint: forecast.paceStatus.tint)
+        }
+    }
+
+    private var forecastContent: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            HStack(spacing: 8) {
+                Label(forecast.paceStatus.title, systemImage: forecast.paceStatus.systemImage)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(forecast.paceStatus.tint)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(forecast.paceStatus.tint.opacity(0.14), in: Capsule())
+
+                Spacer()
+
+                if let estDays = forecast.estimatedDaysRemaining, estDays > 0 {
+                    Text("~\(estDays) يوم")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(AppColors.secondaryText)
+                }
+            }
+
+            Text(forecast.summaryText)
+                .font(.caption)
+                .foregroundStyle(AppColors.secondaryText)
+
+            HStack(spacing: 6) {
+                Text("وزن التقدم:")
+                    .font(.caption2)
+                    .foregroundStyle(AppColors.secondaryText)
+                weightPresetChip("الذكي", preset: .default)
+                weightPresetChip("متوازن", preset: .equal)
+                weightPresetChip("التنفيذ", preset: .executionFocused)
+            }
+        }
+    }
+
+    private func weightPresetChip(_ title: String, preset: GoalSignalWeights) -> some View {
+        let isSelected = weights == preset
+        return Button {
+            withAnimation(.snappy) {
+                weights = preset
+                GoalIntelligenceStore.saveWeights(preset, for: goal.id)
+            }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .bold : .medium))
+                .foregroundStyle(isSelected ? Color.white : AppColors.secondaryText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(isSelected ? accentTint : AppColors.secondarySurface, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func measurableTargetSection(_ target: GoalMeasurableTarget) -> some View {
         let unitLabel = target.unit.isEmpty ? "" : " \(target.unit)"
         return Section {
@@ -361,7 +538,19 @@ struct GoalDetailView: View {
 
                 Spacer(minLength: AppSpacing.sm)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Button {
+                        showsFocusTimer = true
+                    } label: {
+                        Image(systemName: "timer")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(accentTint)
+                            .frame(width: 28, height: 28)
+                            .background(accentTint.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("بدء مؤقت جلسة تعلم")
+
                     Button {
                         adjustTarget(by: -1)
                     } label: {
@@ -550,6 +739,7 @@ struct GoalDetailView: View {
 
     private func reloadExtended() {
         extended = GoalRoutinePersistence.extendedData(for: goal.id)
+        weights = GoalIntelligenceStore.weights(for: goal.id)
     }
 
     private func adjustTarget(by delta: Double) {
@@ -585,31 +775,18 @@ struct GoalDetailView: View {
     }
 
     private func toggleMilestone(_ id: UUID) {
-        GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
-            guard let idx = ext.milestones.firstIndex(where: { $0.id == id }) else { return }
-            ext.milestones[idx].isCompleted.toggle()
-            ext.milestones[idx].completedAt = ext.milestones[idx].isCompleted ? .now : nil
-            if ext.milestones[idx].isCompleted {
-                ext.history.insert(GoalHistoryEvent(title: "إنجاز معلم: \(ext.milestones[idx].title)"), at: 0)
-            }
-        }
+        _ = ActivityProgressEngine.toggleGoalMilestone(id, for: goal.id)
         reloadExtended()
     }
 
     private func deleteMilestone(_ id: UUID) {
-        GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
-            ext.milestones.removeAll { $0.id == id }
-        }
+        _ = ActivityProgressEngine.deleteGoalMilestone(id, for: goal.id)
         reloadExtended()
     }
 
     private func setStatus(_ newStatus: GoalStatus) {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
-            goal.status = newStatus
-            goal.completedAt = newStatus == .completed ? .now : nil
-        }
-        GoalRoutinePersistence.updateExtendedData(for: goal.id) { ext in
-            ext.history.insert(GoalHistoryEvent(title: "تغيير الحالة إلى «\(newStatus.title)»"), at: 0)
+            _ = ActivityProgressEngine.setGoalStatus(goal, to: newStatus, in: context)
         }
         try? context.save()
         reloadExtended()
@@ -620,5 +797,197 @@ struct GoalDetailView: View {
             GoalLinkService.removeLinks(forTaskID: task.id, from: links, in: context)
         }
         try? context.save()
+    }
+
+    // MARK: - Goal Recommendations (D4-B)
+
+    private var goalRecommendationsCard: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            SectionHeader(title: "توصيات الهدف", systemImage: "sparkles", tint: accentTint)
+            ForEach(visibleGoalRecommendations) { rec in
+                goalRecommendationCardView(rec)
+            }
+        }
+    }
+
+    private var goalRecommendationsSection: some View {
+        Section {
+            ForEach(visibleGoalRecommendations) { rec in
+                goalRecommendationCardView(rec)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+        } header: {
+            SectionHeader(title: "توصيات الهدف", systemImage: "sparkles", tint: accentTint)
+        }
+    }
+
+    private func goalRecommendationCardView(_ rec: UnifiedRecommendation) -> some View {
+        let descriptor = RecommendationActionService.describeAction(
+            for: rec,
+            tasks: tasks,
+            habits: habits,
+            goals: [goal]
+        )
+        return UnifiedRecommendationCard(
+            recommendation: rec,
+            lifecycleState: RecommendationStateStore.lifecycleState(for: rec),
+            actionTitle: descriptor.title,
+            isCompact: true,
+            onAccept: {
+                withAnimation(.snappy) {
+                    RecommendationStateStore.accept(rec)
+                    recommendationVersion += 1
+                }
+            },
+            onSnooze: { option in
+                withAnimation(.snappy) {
+                    RecommendationStateStore.snooze(rec, option: option)
+                    recommendationVersion += 1
+                }
+            },
+            onDismiss: {
+                withAnimation(.snappy) {
+                    RecommendationStateStore.dismiss(rec)
+                    recommendationVersion += 1
+                }
+            },
+            onExecute: descriptor.requiresConfirmation ? {
+                pendingRecommendationConfirmation = GoalRecommendationConfirmation(
+                    recommendation: rec,
+                    descriptor: descriptor
+                )
+            } : nil
+        )
+    }
+
+    private func commitGoalRecommendation(_ rec: UnifiedRecommendation) {
+        let outcome = RecommendationActionService.execute(
+            rec,
+            tasks: tasks,
+            habits: habits,
+            goals: [goal],
+            context: context
+        )
+        if case .executed = outcome {
+            withAnimation(.snappy) {
+                recommendationVersion += 1
+                presentationStore.invalidateAll()
+                reloadExtended()
+            }
+        }
+    }
+}
+
+private struct GoalRecommendationConfirmation: Identifiable {
+    var id: String { recommendation.id }
+    let recommendation: UnifiedRecommendation
+    let descriptor: RecommendationActionDescriptor
+}
+
+private struct GoalCourseTimerSheet: View {
+    let goalTitle: String
+    let unit: String
+    let onComplete: (_ minutes: Int, _ incrementOne: Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedMinutes = 25
+    @State private var remainingSeconds = 25 * 60
+    @State private var isRunning = false
+    @State private var incrementOne = true
+
+    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var progress: Double {
+        let total = max(selectedMinutes * 60, 1)
+        return min(max(Double(total - remainingSeconds) / Double(total), 0), 1)
+    }
+
+    private var formattedTime: String {
+        String(format: "%02d:%02d", remainingSeconds / 60, remainingSeconds % 60)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: AppSpacing.lg) {
+                Spacer()
+                Text(goalTitle)
+                    .font(AppTypography.sectionTitle)
+                    .multilineTextAlignment(.center)
+
+                CountdownRing(
+                    progress: progress,
+                    tint: AppColors.brightTeal,
+                    lineWidth: 12,
+                    centerValue: formattedTime,
+                    centerSubtitle: isRunning ? "جارٍ التعلم" : "جاهز"
+                )
+                .frame(width: 190, height: 190)
+
+                HStack(spacing: 8) {
+                    ForEach([15, 25, 45], id: \.self) { mins in
+                        Button("\(mins) د") {
+                            isRunning = false
+                            selectedMinutes = mins
+                            remainingSeconds = mins * 60
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(selectedMinutes == mins ? AppColors.brightTeal : AppColors.secondarySurface, in: Capsule())
+                        .foregroundStyle(selectedMinutes == mins ? .white : .primary)
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Toggle("إضافة +1 \(unit.isEmpty ? "إنجاز" : unit) عند الحفظ", isOn: $incrementOne)
+                    .tint(AppColors.emerald)
+                    .appCard(padding: 12, cornerRadius: 16)
+
+                HStack(spacing: AppSpacing.md) {
+                    Button {
+                        isRunning.toggle()
+                    } label: {
+                        Label(isRunning ? "إيقاف مؤقت" : "ابدأ", systemImage: isRunning ? "pause.fill" : "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+
+                    Button {
+                        let elapsedMins = max((selectedMinutes * 60 - remainingSeconds) / 60, selectedMinutes)
+                        onComplete(elapsedMins, incrementOne)
+                        dismiss()
+                    } label: {
+                        Label("إتمام", systemImage: "checkmark.circle.fill")
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                }
+                Spacer()
+            }
+            .padding(AppSpacing.lg)
+            .appScreenBackground()
+            .appIslandInformationalHeader("مؤقت التعلم", onClose: { dismiss() })
+            #if os(macOS)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("إغلاق") { dismiss() }
+                }
+            }
+            #endif
+            .onReceive(timer) { _ in
+                guard isRunning else { return }
+                if remainingSeconds > 0 {
+                    remainingSeconds -= 1
+                    if remainingSeconds == 0 {
+                        isRunning = false
+                        onComplete(selectedMinutes, incrementOne)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 400, minHeight: 500)
+        #endif
     }
 }

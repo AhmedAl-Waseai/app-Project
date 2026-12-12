@@ -14,12 +14,42 @@ private enum ReportExportFormat {
     }
 }
 
+private enum UnifiedReportDomain: String, CaseIterable, Identifiable {
+    case habits = "العادات"
+    case finance = "المال"
+    case sleep = "النوم"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .habits: "repeat"
+        case .finance: "banknote.fill"
+        case .sleep: "moon.stars.fill"
+        }
+    }
+}
+
 struct HabitReportView: View {
     let habits: [Habit]
     let groups: [ItemGroup]
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppTheme.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
+    @Query(sort: \FinanceTransaction.date, order: .reverse) private var transactions: [FinanceTransaction]
+    @Query(sort: \FinanceCategory.sortOrder) private var categories: [FinanceCategory]
+    @Query private var dayStatuses: [FinanceDayStatus]
+    @Query private var budgets: [FinanceBudget]
+    @Query(sort: \FinanceObligation.dueDate) private var obligations: [FinanceObligation]
+    @Query private var accounts: [FinanceAccount]
+    @Query(sort: \SleepLog.wakeTime, order: .reverse) private var sleepLogs: [SleepLog]
+    @Query private var sleepSchedules: [SleepSchedule]
+
+    @State private var domain: UnifiedReportDomain = .habits
+    @State private var showsFullFinanceReport = false
+    @State private var sleepRangeDays = 7
     @State private var exportDocument: ReportExportDocument?
     @State private var exportType: UTType = .pdf
     @State private var showsExporter = false
@@ -27,45 +57,76 @@ struct HabitReportView: View {
 
     var body: some View {
         NavigationStack {
-            HabitReportContent(habits: habits, groups: groups)
-                .navigationTitle("تقرير الإنجاز")
+            VStack(spacing: 0) {
                 #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
+                iPhoneReportHeader
                 #endif
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        if let shareImage = renderedShareImage() {
-                            ShareLink(
-                                item: shareImage,
-                                preview: SharePreview("إنجازي في Personal OS", image: shareImage)
-                            ) {
-                                Label("مشاركة الإنجاز", systemImage: "square.and.arrow.up.circle")
-                            }
+                domainSwitcher
+                switch domain {
+                case .habits:
+                    HabitReportContent(habits: habits, groups: groups)
+                case .finance:
+                    UnifiedFinanceReportTab(
+                        transactions: transactions,
+                        categories: categories,
+                        dayStatuses: dayStatuses,
+                        budgets: budgets,
+                        obligations: obligations,
+                        accounts: accounts,
+                        onOpenFullReport: { showsFullFinanceReport = true }
+                    )
+                case .sleep:
+                    UnifiedSleepReportTab(
+                        logs: sleepLogs,
+                        schedules: sleepSchedules,
+                        rangeDays: $sleepRangeDays
+                    )
+                }
+            }
+            .sheet(isPresented: $showsFullFinanceReport) {
+                FinanceMonthlyReportView()
+                    .appSheetPresentation()
+            }
+            .appScreenBackground()
+            #if os(macOS)
+            .navigationTitle("تقرير الإنجاز")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    if let shareImage = renderedShareImage() {
+                        ShareLink(
+                            item: shareImage,
+                            preview: SharePreview("إنجازي في Personal OS", image: shareImage)
+                        ) {
+                            Label("مشاركة الإنجاز", systemImage: "square.and.arrow.up.circle")
                         }
-                    }
-
-                    ToolbarItem(placement: .primaryAction) {
-                        Menu {
-                            Button {
-                                export(.pdf)
-                            } label: {
-                                Label("تصدير PDF", systemImage: "doc.richtext")
-                            }
-
-                            Button {
-                                export(.csv)
-                            } label: {
-                                Label("تصدير CSV", systemImage: "tablecells")
-                            }
-                        } label: {
-                            Label("تصدير", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("تم") { dismiss() }
                     }
                 }
+
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            export(.pdf)
+                        } label: {
+                            Label("تصدير PDF", systemImage: "doc.richtext")
+                        }
+
+                        Button {
+                            export(.csv)
+                        } label: {
+                            Label("تصدير CSV", systemImage: "tablecells")
+                        }
+                    } label: {
+                        Label("تصدير", systemImage: "square.and.arrow.up")
+                    }
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("تم") { dismiss() }
+                }
+            }
+            #else
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
         }
         .fileExporter(
             isPresented: $showsExporter,
@@ -112,12 +173,135 @@ struct HabitReportView: View {
         exportType = format.contentType
         showsExporter = true
     }
+
+    private var domainSwitcher: some View {
+        HStack(spacing: 4) {
+            ForEach(UnifiedReportDomain.allCases) { item in
+                let isSelected = domain == item
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        domain = item
+                    }
+                } label: {
+                    Label(item.rawValue, systemImage: item.icon)
+                        .font(.caption.weight(isSelected ? .bold : .medium))
+                        .foregroundStyle(isSelected ? Color.primary : AppColors.secondaryText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(theme.colorIdentity.accent.opacity(colorScheme == .dark ? 0.24 : 0.14))
+                                    .overlay {
+                                        Capsule()
+                                            .strokeBorder(theme.colorIdentity.accent.opacity(0.65), lineWidth: 1)
+                                    }
+                                    .shadow(color: theme.colorIdentity.accent.opacity(0.32), radius: 6, y: 1)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(
+            colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.05),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule()
+                .strokeBorder(AppColors.cardStroke, lineWidth: 1)
+        }
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.bottom, AppSpacing.xs)
+        .frame(maxWidth: 780)
+    }
+
+    #if os(iOS)
+    private var iPhoneReportHeader: some View {
+        HStack(spacing: AppSpacing.sm) {
+            Text("مركز التقارير")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(Color.primary)
+
+            Spacer()
+
+            HStack(spacing: 12) {
+                Menu {
+                    Button {
+                        export(.pdf)
+                    } label: {
+                        Label("تصدير PDF", systemImage: "doc.richtext")
+                    }
+
+                    Button {
+                        export(.csv)
+                    } label: {
+                        Label("تصدير CSV", systemImage: "tablecells")
+                    }
+                } label: {
+                    ZStack {
+                        Circle()
+                            .stroke(
+                                AngularGradient(
+                                    colors: theme.colorIdentity.rainbowProgressColors,
+                                    center: .center
+                                ),
+                                lineWidth: 2
+                            )
+                            .frame(width: 28, height: 28)
+                            .shadow(color: theme.colorIdentity.accent.opacity(0.35), radius: 4)
+
+                        Image(systemName: "arrow.down.doc")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                    }
+                }
+
+                if let shareImage = renderedShareImage() {
+                    ShareLink(
+                        item: shareImage,
+                        preview: SharePreview("إنجازي في Personal OS", image: shareImage)
+                    ) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Color.primary)
+                    }
+                }
+
+                Button {
+                    dismiss()
+                } label: {
+                    Text("تم")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(theme.colorIdentity.softTintText)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(AppColors.cardStroke, lineWidth: 1)
+            }
+        }
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.top, AppSpacing.sm)
+        .padding(.bottom, AppSpacing.xs)
+    }
+    #endif
 }
 
 struct HabitReportContent: View {
     let habits: [Habit]
     let groups: [ItemGroup]
 
+    @Environment(AppTheme.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var tab: ReportTab = .analytics
 
     private enum ReportTab: String, CaseIterable, Identifiable {
@@ -129,12 +313,45 @@ struct HabitReportContent: View {
     var body: some View {
         ScrollView {
             VStack(spacing: AppSpacing.md) {
-                Picker("العرض", selection: $tab) {
+                HStack(spacing: 4) {
                     ForEach(ReportTab.allCases) { item in
-                        Text(item.rawValue).tag(item)
+                        let isSelected = tab == item
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                tab = item
+                            }
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.subheadline.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? Color.white : AppColors.secondaryText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background {
+                                    if isSelected {
+                                        Capsule()
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [theme.colorIdentity.accent, theme.colorIdentity.secondaryAccent],
+                                                    startPoint: .leading,
+                                                    endPoint: .trailing
+                                                )
+                                            )
+                                            .shadow(color: theme.colorIdentity.accent.opacity(0.4), radius: 8, y: 2)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+                .padding(4)
+                .background(
+                    colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05),
+                    in: Capsule()
+                )
+                .overlay {
+                    Capsule()
+                        .strokeBorder(AppColors.cardStroke, lineWidth: 1)
+                }
                 .padding(.horizontal, AppSpacing.md)
                 .padding(.top, AppSpacing.sm)
                 .frame(maxWidth: 780)
@@ -154,6 +371,7 @@ struct HabitReportBody: View {
     let habits: [Habit]
     let groups: [ItemGroup]
 
+    @Environment(AppTheme.self) private var theme
     @State private var expandedGroups: Set<String> = []
 
     private var report: HabitReport {
@@ -202,8 +420,9 @@ struct HabitReportBody: View {
     private var summaryCard: some View {
         let weekly = report.last7
         let percent = Int((weekly.fraction * 100).rounded())
+        let ringProgress = max(weekly.fraction, 0.04)
 
-        return AtmosphericGlowCard(glowColor: AppColors.luminousAmber, glowAlignment: .topLeading) {
+        return AtmosphericGlowCard(glowColor: theme.colorIdentity.accent, glowAlignment: .topLeading) {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -227,19 +446,38 @@ struct HabitReportBody: View {
                 }
 
                 HStack(spacing: AppSpacing.lg) {
-                    CountdownRing(
-                        progress: weekly.fraction,
-                        tint: weekly.fraction >= 1 ? AppColors.emerald : AppColors.luminousAmber,
-                        lineWidth: 10,
-                        centerValue: "\(percent)٪",
-                        centerSubtitle: "\(weekly.done)/\(weekly.total)"
-                    )
+                    ZStack {
+                        Circle()
+                            .stroke(Color.primary.opacity(0.10), lineWidth: 11)
+
+                        Circle()
+                            .trim(from: 0, to: ringProgress)
+                            .stroke(
+                                AngularGradient(
+                                    colors: theme.colorIdentity.rainbowProgressColors,
+                                    center: .center,
+                                    startAngle: .degrees(-90),
+                                    endAngle: .degrees(270)
+                                ),
+                                style: StrokeStyle(lineWidth: 11, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                            .shadow(color: theme.colorIdentity.accent.opacity(0.4), radius: 8)
+
+                        VStack(spacing: 2) {
+                            Text("\(percent)٪")
+                                .font(.system(.title2, design: .rounded, weight: .bold).monospacedDigit())
+                            Text("\(weekly.done)/\(weekly.total)")
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .foregroundStyle(AppColors.secondaryText)
+                        }
+                    }
                     .frame(width: 108, height: 108)
 
                     VStack(alignment: .leading, spacing: AppSpacing.sm) {
                         statLine(title: "اليوم", value: "\(report.today.done) من \(report.today.total)", icon: "sun.max.fill", tint: AppColors.luminousAmber)
                         statLine(title: "سلسلة حالية", value: report.bestStreak == 0 ? "—" : ArabicCount.streakDays(report.bestStreak), icon: "flame.fill", tint: AppColors.emberCoral)
-                        statLine(title: "أقوى يوم", value: report.bestWeekday.map { Weekday.fullName($0.weekday) } ?? "—", icon: "star.fill", tint: AppColors.brightTeal)
+                        statLine(title: "أقوى يوم", value: report.bestWeekday.map { Weekday.fullName($0.weekday) } ?? "—", icon: "star.fill", tint: AppColors.emerald)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -276,8 +514,11 @@ struct HabitReportBody: View {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 Label("الاتجاه الأسبوعي", systemImage: "chart.xyaxis.line")
                     .font(AppTypography.rowTitle)
-                ReportLineChart(points: points, tint: AppColors.electricIndigo)
-                    .frame(height: 145)
+                ReportLineChart(
+                    points: points,
+                    gradientColors: [AppColors.brightTeal, Color.cyan, AppColors.electricIndigo, AppColors.goalPlum]
+                )
+                .frame(height: 145)
             }
         }
     }
@@ -287,12 +528,15 @@ struct HabitReportBody: View {
             ReportLineChart.Point(label: Weekday.shortName($0.weekday), value: $0.average)
         }
 
-        return AtmosphericGlowCard(glowColor: AppColors.brightTeal, glowAlignment: .topTrailing) {
+        return AtmosphericGlowCard(glowColor: AppColors.emerald, glowAlignment: .topTrailing) {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 Label("أداؤك حسب أيام الأسبوع", systemImage: "calendar")
                     .font(AppTypography.rowTitle)
-                ReportLineChart(points: points, tint: AppColors.brightTeal)
-                    .frame(height: 135)
+                ReportLineChart(
+                    points: points,
+                    gradientColors: [AppColors.emerald, theme.colorIdentity.accent, AppColors.luminousAmber, AppColors.emberCoral]
+                )
+                .frame(height: 135)
             }
         }
     }
@@ -524,7 +768,7 @@ private struct ReportLineChart: View {
     }
 
     let points: [Point]
-    var tint: Color
+    var gradientColors: [Color]
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -566,7 +810,10 @@ private struct ReportLineChart: View {
                         }
                         .fill(
                             LinearGradient(
-                                colors: [tint.opacity(0.26), tint.opacity(0.01)],
+                                colors: [
+                                    (gradientColors.first ?? AppColors.accent).opacity(0.24),
+                                    (gradientColors.last ?? AppColors.accent).opacity(0.02)
+                                ],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
@@ -578,19 +825,33 @@ private struct ReportLineChart: View {
                                 path.addLine(to: coord)
                             }
                         }
-                        .stroke(tint, style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
-                        .shadow(color: tint.opacity(0.35), radius: 6)
+                        .stroke(
+                            LinearGradient(
+                                colors: gradientColors,
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
+                        )
+                        .shadow(color: (gradientColors.last ?? AppColors.accent).opacity(0.42), radius: 7)
 
-                        ForEach(Array(coords.enumerated()), id: \.offset) { _, coord in
+                        ForEach(Array(coords.enumerated()), id: \.offset) { idx, coord in
+                            let dotColor = gradientColors[idx % max(gradientColors.count, 1)]
                             Circle()
                                 .fill(AppColors.cardBackground)
-                                .frame(width: 8, height: 8)
+                                .frame(width: 9, height: 9)
                                 .overlay {
                                     Circle()
-                                        .stroke(tint, lineWidth: 2)
+                                        .stroke(dotColor, lineWidth: 2.2)
                                 }
+                                .shadow(color: dotColor.opacity(0.5), radius: 3)
                                 .position(coord)
                         }
+                    } else {
+                        Text("لا بيانات كافية للعرض بعد")
+                            .font(.caption)
+                            .foregroundStyle(AppColors.secondaryText)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -686,6 +947,199 @@ private struct ShareableAchievementCard: View {
         .frame(width: 380)
         .background(AppColors.cardBackground)
         .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+// MARK: - Unified Reports Hub: Finance & Sleep Tabs
+
+private struct UnifiedFinanceReportTab: View {
+    let transactions: [FinanceTransaction]
+    let categories: [FinanceCategory]
+    let dayStatuses: [FinanceDayStatus]
+    let budgets: [FinanceBudget]
+    let obligations: [FinanceObligation]
+    let accounts: [FinanceAccount]
+    let onOpenFullReport: () -> Void
+
+    @Environment(AppTheme.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(AppSettingsKeys.financeIncomePattern) private var patternRaw = IncomePattern.variableDaily.rawValue
+
+    private var currentMonth: FinanceMonthKey { FinanceMonthKey.from(date: .now) }
+    private var pattern: IncomePattern { IncomePattern(rawValue: patternRaw) ?? .variableDaily }
+
+    private var summary: MonthlyFinancialSummary {
+        let savingsIDs = Set(accounts.filter { $0.kind == .savings }.map(\.id))
+        return FinanceAnalyticsEngine.summarizeMonth(
+            currentMonth,
+            transactions: transactions.map(\.snapshot),
+            categories: categories.map(\.snapshot),
+            dayStatuses: dayStatuses.map(\.snapshot),
+            budgets: budgets.map(\.snapshot),
+            obligations: obligations.map(\.snapshot),
+            savingsAccountIDs: savingsIDs,
+            incomePattern: pattern
+        )
+    }
+
+    private var balanceRatio: Double {
+        guard summary.confirmedIncome > 0 else { return 0 }
+        return min(max(summary.netCashFlow / summary.confirmedIncome, 0), 1)
+    }
+
+    var body: some View {
+        let isSurplus = summary.netCashFlow >= 0
+        let heroTint = isSurplus ? AppColors.emerald : AppColors.crimson
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                AtmosphericGlowCard(glowColor: heroTint, glowAlignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(currentMonth.displayTitle())
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AppColors.secondaryText)
+                                Text("تقرير المال الشهري")
+                                    .font(AppTypography.sectionTitle)
+                            }
+                            Spacer()
+                            Button(action: onOpenFullReport) {
+                                Label("التقرير الكامل", systemImage: "arrow.up.left.square")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(theme.colorIdentity.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        HStack(spacing: 16) {
+                            ZStack {
+                                Circle()
+                                    .stroke(Color.primary.opacity(0.10), lineWidth: 10)
+                                Circle()
+                                    .trim(from: 0, to: max(balanceRatio, 0.06))
+                                    .stroke(
+                                        AngularGradient(
+                                            colors: isSurplus
+                                                ? [AppColors.emerald, AppColors.brightTeal, AppColors.emerald]
+                                                : [AppColors.crimson, AppColors.emberCoral, AppColors.crimson],
+                                            center: .center
+                                        ),
+                                        style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                                    )
+                                    .rotationEffect(.degrees(-90))
+                                Text("\(Int((balanceRatio * 100).rounded()))٪")
+                                    .font(.system(.title3, design: .rounded, weight: .bold).monospacedDigit())
+                            }
+                            .frame(width: 86, height: 86)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("صافي التدفق: \(FinanceAnalyticsEngine.formattedAmount(summary.netCashFlow))")
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(heroTint)
+                                Text("الدخل المؤكد: \(FinanceAnalyticsEngine.formattedAmount(summary.confirmedIncome))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(AppColors.emerald)
+                                Text("المصروفات: \(FinanceAnalyticsEngine.formattedAmount(summary.totalExpenses))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(AppColors.crimson)
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeader(title: "أعلى فئات الإنفاق", systemImage: "chart.pie.fill", tint: AppColors.electricIndigo)
+                    if summary.expensesByCategory.isEmpty {
+                        Text("لا توجد مصروفات مسجلة لهذا الشهر بعد.")
+                            .font(.caption)
+                            .foregroundStyle(AppColors.secondaryText)
+                    } else {
+                        ForEach(summary.expensesByCategory.prefix(5)) { item in
+                            HStack {
+                                Label(item.categoryName, systemImage: item.icon)
+                                    .font(.subheadline)
+                                Spacer()
+                                Text(FinanceAnalyticsEngine.formattedAmount(item.totalAmount))
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                            }
+                            ProgressBar(fraction: min(1.0, item.sharePercent / 100.0), tint: AppColors.electricIndigo, height: 5)
+                        }
+                    }
+                }
+                .appCard()
+            }
+            .appScreenContent(maxWidth: 780)
+        }
+        .appScreenBackground()
+    }
+}
+
+private struct UnifiedSleepReportTab: View {
+    let logs: [SleepLog]
+    let schedules: [SleepSchedule]
+    @Binding var rangeDays: Int
+
+    private var logSnapshots: [SleepLogSnapshot] { logs.map(\.snapshot) }
+    private var scheduleSnapshots: [SleepScheduleSnapshot] { schedules.map(\.snapshot) }
+    private var summary: SleepAnalyticsSummary {
+        SleepAnalyticsService.summarize(logs: logSnapshots, schedules: scheduleSnapshots)
+    }
+    private var insights: [SleepInsight] {
+        SleepInsightsEngine.generate(logs: logSnapshots, schedules: scheduleSnapshots)
+    }
+
+    var body: some View {
+        let consistency = Double(summary.overallConsistencyPercent ?? 0) / 100.0
+        ScrollView {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                AtmosphericGlowCard(glowColor: AppColors.sleepIndigo, glowAlignment: .topLeading) {
+                    HStack(spacing: 16) {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 10)
+                            Circle()
+                                .trim(from: 0, to: max(consistency, 0.06))
+                                .stroke(AppColors.sleepIndigo, style: StrokeStyle(lineWidth: 10, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                            Text(summary.overallConsistencyPercent.map { "\($0)٪" } ?? "—")
+                                .font(.system(.title3, design: .rounded, weight: .bold).monospacedDigit())
+                        }
+                        .frame(width: 86, height: 86)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("تقرير النوم والتعافي")
+                                .font(AppTypography.sectionTitle)
+                            Text("المتوسط الأسبوعي: \(summary.weeklyAverageMinutes.map { SleepCalculationService.formattedDuration($0, isEnglish: false) } ?? "—")")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AppColors.sleepIndigo)
+                            Text("تحقيق الهدف (30 يوماً): \(summary.goalAchievementPercent.map { "\($0)٪" } ?? "—")")
+                                .font(.caption)
+                                .foregroundStyle(AppColors.secondaryText)
+                        }
+                    }
+                }
+
+                SleepChartsView(logs: logSnapshots, schedules: scheduleSnapshots, rangeDays: $rangeDays)
+
+                if !insights.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionHeader(title: "رؤى النوم", systemImage: "sparkles", tint: AppColors.sleepIndigo)
+                        ForEach(insights) { insight in
+                            Text("• \(insight.title): \(insight.detail)")
+                                .font(.caption)
+                                .foregroundStyle(AppColors.secondaryText)
+                        }
+                    }
+                    .appCard()
+                }
+            }
+            .appScreenContent(maxWidth: 780)
+        }
+        .appScreenBackground()
     }
 }
 

@@ -301,6 +301,10 @@ final class FinanceTransaction {
     /// ساعات العمل المسجلة (اختياري).
     var hoursWorked: Double? = nil
     var wasAutoCategorized: Bool = false
+    /// F4: معرّف قاعدة التكرار التي ولّدت هذه المعاملة (اختياري).
+    var recurringRuleID: UUID? = nil
+    /// F4: مفتاح توليد فريد (ruleID|dayKey) لمنع التكرار.
+    var generatedKey: String = ""
     var createdAt: Date = Date.now
     var updatedAt: Date = Date.now
 
@@ -321,6 +325,8 @@ final class FinanceTransaction {
         jobsCount: Int? = nil,
         hoursWorked: Double? = nil,
         wasAutoCategorized: Bool = false,
+        recurringRuleID: UUID? = nil,
+        generatedKey: String = "",
         createdAt: Date = .now,
         updatedAt: Date = .now
     ) {
@@ -340,6 +346,8 @@ final class FinanceTransaction {
         self.jobsCount = jobsCount
         self.hoursWorked = hoursWorked
         self.wasAutoCategorized = wasAutoCategorized
+        self.recurringRuleID = recurringRuleID
+        self.generatedKey = generatedKey
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -444,6 +452,84 @@ final class FinanceBudget {
     }
 }
 
+/// تكرار الالتزام. لا يولّد التالي إلا عند الدفع.
+nonisolated enum FinanceObligationRecurrence: String, CaseIterable, Identifiable, Sendable {
+    case none
+    case weekly
+    case monthly
+    case yearly
+
+    var id: String { rawValue }
+
+    var title: String {
+        let isEnglish = AppLanguage.current() == .english
+        switch self {
+        case .none:    return isEnglish ? "One time" : "مرة واحدة"
+        case .weekly:  return isEnglish ? "Weekly" : "أسبوعي"
+        case .monthly: return isEnglish ? "Monthly" : "شهري"
+        case .yearly:  return isEnglish ? "Yearly" : "سنوي"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .none: return "minus"
+        case .weekly: return "arrow.clockwise"
+        case .monthly: return "calendar"
+        case .yearly: return "calendar.badge.clock"
+        }
+    }
+
+    /// أول موعد بعد `dueDate`، مع الحفاظ على يوم الشهر الأصلي وقصّه لنهاية الشهر.
+    /// أمثلة: 31 يناير ← 28 فبراير (أو 29 في الكبيسة) ← 31 مارس.
+    func nextDueDate(
+        after dueDate: Date,
+        anchorDay: Int,
+        calendar: Calendar
+    ) -> Date? {
+        switch self {
+        case .none:
+            return nil
+        case .weekly:
+            return calendar.date(byAdding: .day, value: 7, to: dueDate)
+        case .monthly:
+            let components = calendar.dateComponents([.year, .month, .hour, .minute, .second], from: dueDate)
+            guard let year = components.year, let month = components.month else { return nil }
+            let moved = DateComponents(year: year, month: month + 1, day: 1)
+            guard let monthStart = calendar.date(from: moved),
+                  let dayRange = calendar.range(of: .day, in: .month, for: monthStart) else {
+                return nil
+            }
+            let day = min(max(anchorDay, 1), dayRange.count)
+            return calendar.date(from: DateComponents(
+                year: year,
+                month: month + 1,
+                day: day,
+                hour: components.hour,
+                minute: components.minute,
+                second: components.second
+            ))
+        case .yearly:
+            let components = calendar.dateComponents([.year, .month, .hour, .minute, .second], from: dueDate)
+            guard let year = components.year, let month = components.month else { return nil }
+            let targetYear = year + 1
+            let probe = calendar.date(from: DateComponents(year: targetYear, month: month, day: 1))
+            guard let probe, let dayRange = calendar.range(of: .day, in: .month, for: probe) else {
+                return nil
+            }
+            let day = min(max(anchorDay, 1), dayRange.count)
+            return calendar.date(from: DateComponents(
+                year: targetYear,
+                month: month,
+                day: day,
+                hour: components.hour,
+                minute: components.minute,
+                second: components.second
+            ))
+        }
+    }
+}
+
 /// التزام مالي قادم (إيجار، اشتراك، فاتورة، قسط) يُعرض في الملخص الشهري.
 @Model
 final class FinanceObligation {
@@ -455,6 +541,17 @@ final class FinanceObligation {
     var isPaid: Bool = false
     var createdAt: Date = Date.now
 
+    /// F3: المعاملة التي أنشأها الدفع (اختياري؛ الالتزامات القديمة المدفوعة بلا معاملة).
+    var paidTransactionID: UUID? = nil
+    /// F3: حساب الدفع المفضّل.
+    var accountID: UUID? = nil
+    /// F3: none / weekly / monthly / yearly.
+    var recurrenceRaw: String = FinanceObligationRecurrence.none.rawValue
+    /// F3: يوم الشهر الأصلي لمنع انجراف 31 → 28 → 28.
+    var recurrenceAnchorDay: Int = 0
+    /// F3: الالتزام المصدر الذي ولّد هذا الالتزام.
+    var generatedFromID: UUID? = nil
+
     init(
         id: UUID = UUID(),
         title: String,
@@ -462,7 +559,12 @@ final class FinanceObligation {
         dueDate: Date = .now,
         categoryID: UUID? = nil,
         isPaid: Bool = false,
-        createdAt: Date = .now
+        createdAt: Date = .now,
+        paidTransactionID: UUID? = nil,
+        accountID: UUID? = nil,
+        recurrence: FinanceObligationRecurrence = .none,
+        recurrenceAnchorDay: Int = 0,
+        generatedFromID: UUID? = nil
     ) {
         self.id = id
         self.title = title
@@ -471,5 +573,283 @@ final class FinanceObligation {
         self.categoryID = categoryID
         self.isPaid = isPaid
         self.createdAt = createdAt
+        self.paidTransactionID = paidTransactionID
+        self.accountID = accountID
+        self.recurrenceRaw = recurrence.rawValue
+        self.recurrenceAnchorDay = recurrenceAnchorDay
+        self.generatedFromID = generatedFromID
+    }
+
+    var recurrence: FinanceObligationRecurrence {
+        get { FinanceObligationRecurrence(rawValue: recurrenceRaw) ?? .none }
+        set { recurrenceRaw = newValue.rawValue }
     }
 }
+
+// MARK: - F4: المعاملات المتكررة
+
+/// تكرار قاعدة المعاملة المتكررة.
+nonisolated enum FinanceRecurringFrequency: String, Codable, CaseIterable, Identifiable, Sendable {
+    case daily
+    case weekly
+    case monthly
+    case yearly
+
+    var id: String { rawValue }
+
+    var title: String {
+        let isEnglish = AppLanguage.current() == .english
+        switch self {
+        case .daily:   return isEnglish ? "Daily" : "يومي"
+        case .weekly:  return isEnglish ? "Weekly" : "أسبوعي"
+        case .monthly: return isEnglish ? "Monthly" : "شهري"
+        case .yearly:  return isEnglish ? "Yearly" : "سنوي"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .daily:   return "sun.max"
+        case .weekly:  return "arrow.clockwise"
+        case .monthly: return "calendar"
+        case .yearly:  return "calendar.badge.clock"
+        }
+    }
+
+    /// يحسب الموعد التالي بعد `date` مع الحفاظ على `anchorDay` لمنع انجراف نهاية الشهر.
+    func nextOccurrence(after date: Date, anchorDay: Int, calendar: Calendar) -> Date? {
+        switch self {
+        case .daily:
+            return calendar.date(byAdding: .day, value: 1, to: date)
+        case .weekly:
+            return calendar.date(byAdding: .day, value: 7, to: date)
+        case .monthly:
+            let components = calendar.dateComponents([.year, .month, .hour, .minute, .second], from: date)
+            guard let year = components.year, let month = components.month else { return nil }
+            let probe = DateComponents(year: year, month: month + 1, day: 1)
+            guard let monthStart = calendar.date(from: probe),
+                  let dayRange = calendar.range(of: .day, in: .month, for: monthStart) else {
+                return nil
+            }
+            let day = min(max(anchorDay, 1), dayRange.count)
+            return calendar.date(from: DateComponents(
+                year: year,
+                month: month + 1,
+                day: day,
+                hour: components.hour,
+                minute: components.minute,
+                second: components.second
+            ))
+        case .yearly:
+            let components = calendar.dateComponents([.year, .month, .hour, .minute, .second], from: date)
+            guard let year = components.year, let month = components.month else { return nil }
+            let targetYear = year + 1
+            guard let probe = calendar.date(from: DateComponents(year: targetYear, month: month, day: 1)),
+                  let dayRange = calendar.range(of: .day, in: .month, for: probe) else {
+                return nil
+            }
+            let day = min(max(anchorDay, 1), dayRange.count)
+            return calendar.date(from: DateComponents(
+                year: targetYear,
+                month: month,
+                day: day,
+                hour: components.hour,
+                minute: components.minute,
+                second: components.second
+            ))
+        }
+    }
+}
+
+/// قاعدة معاملة متكررة (دخل، مصروف، أو تحويل) تولّد معاملات عند الاستحقاق بشكل غير مكرر.
+@Model
+final class FinanceRecurringRule {
+    var id: UUID = UUID()
+    var title: String = ""
+    var amount: Double = 0
+    var typeRaw: String = FinanceTransactionType.expense.rawValue
+    var categoryID: UUID? = nil
+    var accountID: UUID? = nil
+    var targetAccountID: UUID? = nil
+    var frequencyRaw: String = FinanceRecurringFrequency.monthly.rawValue
+    var anchorDay: Int = 1
+    var startDate: Date = Date.now
+    var endDate: Date? = nil
+    var lastGeneratedDayKey: String = ""
+    var requiresConfirmation: Bool = false
+    var isEnabled: Bool = true
+    var createdAt: Date = Date.now
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        amount: Double,
+        type: FinanceTransactionType = .expense,
+        categoryID: UUID? = nil,
+        accountID: UUID? = nil,
+        targetAccountID: UUID? = nil,
+        frequency: FinanceRecurringFrequency = .monthly,
+        anchorDay: Int = 1,
+        startDate: Date = .now,
+        endDate: Date? = nil,
+        lastGeneratedDayKey: String = "",
+        requiresConfirmation: Bool = false,
+        isEnabled: Bool = true,
+        createdAt: Date = .now
+    ) {
+        self.id = id
+        self.title = title
+        self.amount = max(0, amount)
+        self.typeRaw = type.rawValue
+        self.categoryID = categoryID
+        self.accountID = accountID
+        self.targetAccountID = targetAccountID
+        self.frequencyRaw = frequency.rawValue
+        self.anchorDay = min(max(anchorDay, 1), 31)
+        self.startDate = startDate
+        self.endDate = endDate
+        self.lastGeneratedDayKey = lastGeneratedDayKey
+        self.requiresConfirmation = requiresConfirmation
+        self.isEnabled = isEnabled
+        self.createdAt = createdAt
+    }
+
+    var type: FinanceTransactionType {
+        get { FinanceTransactionType(rawValue: typeRaw) ?? .expense }
+        set { typeRaw = newValue.rawValue }
+    }
+
+    var frequency: FinanceRecurringFrequency {
+        get { FinanceRecurringFrequency(rawValue: frequencyRaw) ?? .monthly }
+        set { frequencyRaw = newValue.rawValue }
+    }
+}
+
+// MARK: - F5: الديون والسلف
+
+/// اتجاه الدين: لي عند الناس أم عليّ للناس.
+nonisolated enum FinanceDebtDirection: String, Codable, CaseIterable, Identifiable, Sendable {
+    case owedToMe
+    case iOwe
+
+    var id: String { rawValue }
+
+    var title: String {
+        let isEnglish = AppLanguage.current() == .english
+        switch self {
+        case .owedToMe: return isEnglish ? "Owed to Me" : "لي عند الناس"
+        case .iOwe:     return isEnglish ? "I Owe" : "عليّ للناس"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .owedToMe: return "arrow.down.left.circle.fill"
+        case .iOwe:     return "arrow.up.right.circle.fill"
+        }
+    }
+}
+
+/// سجل دين أو سلفة مرتبط بشخص معين.
+@Model
+final class FinanceDebt {
+    var id: UUID = UUID()
+    var personName: String = ""
+    var directionRaw: String = FinanceDebtDirection.owedToMe.rawValue
+    var principal: Double = 0
+    var dueDate: Date? = nil
+    var notes: String = ""
+    var isSettled: Bool = false
+    var createdAt: Date = Date.now
+
+    init(
+        id: UUID = UUID(),
+        personName: String,
+        direction: FinanceDebtDirection = .owedToMe,
+        principal: Double,
+        dueDate: Date? = nil,
+        notes: String = "",
+        isSettled: Bool = false,
+        createdAt: Date = .now
+    ) {
+        self.id = id
+        self.personName = personName
+        self.directionRaw = direction.rawValue
+        self.principal = max(0, principal)
+        self.dueDate = dueDate
+        self.notes = notes
+        self.isSettled = isSettled
+        self.createdAt = createdAt
+    }
+
+    var direction: FinanceDebtDirection {
+        get { FinanceDebtDirection(rawValue: directionRaw) ?? .owedToMe }
+        set { directionRaw = newValue.rawValue }
+    }
+}
+
+/// دفعة سداد جزئية أو كاملة على دين.
+@Model
+final class FinanceDebtPayment {
+    var id: UUID = UUID()
+    var debtID: UUID = UUID()
+    var amount: Double = 0
+    var date: Date = Date.now
+    var accountID: UUID? = nil
+    var transactionID: UUID? = nil
+    var notes: String = ""
+
+    init(
+        id: UUID = UUID(),
+        debtID: UUID,
+        amount: Double,
+        date: Date = .now,
+        accountID: UUID? = nil,
+        transactionID: UUID? = nil,
+        notes: String = ""
+    ) {
+        self.id = id
+        self.debtID = debtID
+        self.amount = max(0, amount)
+        self.date = date
+        self.accountID = accountID
+        self.transactionID = transactionID
+        self.notes = notes
+    }
+}
+
+// MARK: - F6: أهداف الادخار
+
+/// هدف ادخار مالي (مربوط بحساب ادخار أو متتبع يدوياً، بلا ربط بالنقاط).
+@Model
+final class FinanceSavingsGoal {
+    var id: UUID = UUID()
+    var title: String = ""
+    var targetAmount: Double = 0
+    var targetDate: Date? = nil
+    var linkedAccountID: UUID? = nil
+    var manualSaved: Double = 0
+    var createdAt: Date = Date.now
+    var isCompleted: Bool = false
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        targetAmount: Double,
+        targetDate: Date? = nil,
+        linkedAccountID: UUID? = nil,
+        manualSaved: Double = 0,
+        createdAt: Date = .now,
+        isCompleted: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.targetAmount = max(0, targetAmount)
+        self.targetDate = targetDate
+        self.linkedAccountID = linkedAccountID
+        self.manualSaved = max(0, manualSaved)
+        self.createdAt = createdAt
+        self.isCompleted = isCompleted
+    }
+}
+

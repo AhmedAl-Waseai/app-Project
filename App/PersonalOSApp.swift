@@ -63,27 +63,73 @@ struct PersonalOSApp: App {
             }
         }
         #if os(macOS)
-        .defaultSize(width: 1080, height: 720)
+        .defaultSize(width: 1180, height: 760)
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("عنصر جديد") {
+                    shell.handleNewItemCommand(section: router.section)
+                }
+                .keyboardShortcut(
+                    MacKeyboardShortcuts.newItem.keyEquivalent,
+                    modifiers: MacKeyboardShortcuts.newItem.eventModifiers
+                )
+            }
+            CommandMenu("أوامر") {
+                Button("لوحة الأوامر") {
+                    let shouldOpen = !shell.showsCommandPalette
+                    _ = shell.dismissTransientOverlays()
+                    shell.showsCommandPalette = shouldOpen
+                }
+                .keyboardShortcut(
+                    MacKeyboardShortcuts.commandPalette.keyEquivalent,
+                    modifiers: MacKeyboardShortcuts.commandPalette.eventModifiers
+                )
+
+                Button("البحث الشامل") {
+                    let shouldOpen = !shell.showsQuickFind
+                    _ = shell.dismissTransientOverlays()
+                    shell.showsQuickFind = shouldOpen
+                }
+                .keyboardShortcut(
+                    MacKeyboardShortcuts.search.keyEquivalent,
+                    modifiers: MacKeyboardShortcuts.search.eventModifiers
+                )
+
+                Button("إظهار/إخفاء لوحة التفاصيل") {
+                    NotificationCenter.default.post(name: .macToggleInspector, object: nil)
+                }
+                .keyboardShortcut(
+                    MacKeyboardShortcuts.toggleInspector.keyEquivalent,
+                    modifiers: MacKeyboardShortcuts.toggleInspector.eventModifiers
+                )
+
+                Divider()
+
+                Button("إغلاق اللوحات المؤقتة") {
+                    _ = shell.dismissTransientOverlays()
+                }
+            }
             CommandMenu("تنقّل") {
                 ForEach(AppSection.allCases) { section in
                     let shortcutIndex = AppSection.allCases.firstIndex(of: section) ?? 0
 
-                    if shortcutIndex < 9 {
+                    if let shortcut = MacKeyboardShortcuts.navigation(index: shortcutIndex) {
                         Button(section.title) { router.select(section) }
-                            .keyboardShortcut(
-                                KeyEquivalent(Character(String(shortcutIndex + 1))),
-                                modifiers: .command
-                            )
+                            .keyboardShortcut(shortcut.keyEquivalent, modifiers: shortcut.eventModifiers)
                     } else {
                         Button(section.title) { router.select(section) }
                     }
                 }
             }
+            MacWindowCommands()
         }
         #endif
 
         #if os(macOS)
+        workspaceWindow(.planner)
+        workspaceWindow(.goals)
+        workspaceWindow(.library)
+
         Settings {
             if let container = containerHolder.result.container {
                 SettingsView()
@@ -116,6 +162,28 @@ struct PersonalOSApp: App {
         .menuBarExtraStyle(.window)
         #endif
     }
+
+    #if os(macOS)
+    @SceneBuilder
+    private func workspaceWindow(_ windowID: WorkspaceWindowID) -> some Scene {
+        Window(windowID.title, id: windowID.rawValue) {
+            if let container = containerHolder.result.container {
+                MacWorkspaceWindowHostView(
+                    windowID: windowID,
+                    container: container,
+                    theme: theme,
+                    language: currentLanguage
+                )
+            } else {
+                DatabaseErrorView(
+                    message: containerHolder.result.errorMessage ?? "تعذّر فتح قاعدة البيانات.",
+                    onRetry: containerHolder.retry
+                )
+            }
+        }
+        .defaultSize(width: 980, height: 680)
+    }
+    #endif
 }
 
 #if os(macOS)
@@ -159,7 +227,7 @@ private struct MenuBarHabitsView: View {
                     let done = habit.isCompleted()
                     Button {
                         withAnimation(.snappy) {
-                            habit.toggle(in: context)
+                            _ = ActivityProgressEngine.toggleHabit(habit, source: "menuBarExtra", in: context)
                         }
                         try? context.save()
                         Task { await HabitReminder.refresh(habit: habit) }
